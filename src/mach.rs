@@ -6,6 +6,8 @@ pub(crate) const VM_PROT_WRITE: i32 = 0x2;
 pub(crate) const VM_REGION_BASIC_INFO_64: i32 = 9;
 // sizeof(vm_region_basic_info_data_64_t) / sizeof(natural_t)
 pub(crate) const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
+pub(crate) const VM_INHERIT_COPY: u32 = 1;
+pub(crate) const VM_INHERIT_NONE: u32 = 2;
 
 unsafe extern "C" {
     pub(crate) fn mach_vm_allocate(
@@ -19,6 +21,13 @@ unsafe extern "C" {
         target: nix::libc::mach_port_t,
         address: u64,
         size: u64,
+    ) -> i32;
+
+    pub(crate) fn mach_vm_inherit(
+        target: nix::libc::mach_port_t,
+        address: u64,
+        size: u64,
+        inheritance: u32,
     ) -> i32;
 
     pub(crate) fn mach_vm_map(

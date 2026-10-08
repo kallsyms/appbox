@@ -919,15 +919,13 @@ mod tests {
 
     #[test]
     fn suspended_vms_resume_on_both_sides_of_a_fork() -> Result<()> {
-        // Forking after using Hypervisor.framework needs os_log off from the process's start (see
-        // crate::respawn), and no other tests running meanwhile, so this runs in a process of its
-        // own.
+        // Forking needs no other tests running meanwhile (with VMs of their own), so this runs in
+        // a process of its own.
         const ALONE: &str = "APPBOX_TEST_ALONE";
         if std::env::var_os(ALONE).is_none() {
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "vm::tests::suspended_vms_resume_on_both_sides_of_a_fork"])
                 .env(ALONE, "1")
-                .env("OS_ACTIVITY_MODE", "disable")
                 .status()?;
             anyhow::ensure!(status.success(), "{status}");
             return Ok(());
@@ -966,15 +964,15 @@ mod tests {
 
         let suspended = vm.suspend()?;
         assert!(no_vm());
-        match unsafe { nix::unistd::fork() }? {
-            nix::unistd::ForkResult::Child => {
+        match crate::fork::fork_host()? {
+            crate::fork::Side::Child => {
                 let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<bool> {
                     let mut vm = VmManager::resume(suspended)?;
                     Ok(swap(&mut vm, 20)? == 10 && swap(&mut vm, 0)? == 20)
                 }));
                 unsafe { nix::libc::_exit(if matches!(ok, Ok(Ok(true))) { 0 } else { 1 }) };
             }
-            nix::unistd::ForkResult::Parent { child } => {
+            crate::fork::Side::Parent(child) => {
                 let mut vm = VmManager::resume(suspended)?;
                 assert_eq!(swap(&mut vm, 30)?, 10);
                 let status = nix::sys::wait::waitpid(child, None)?;

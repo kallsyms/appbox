@@ -126,11 +126,16 @@ at all (`appbox::fork`), which `vm::no_vm` checks:
   libtrace buffer) is dropped from the child's VM, as the kernel dropped it from the host.
 
 The child of a process that has used Hypervisor.framework needs two more things:
-- **os_log off.** Creating a vCPU logs, and in a fork's child libtrace's lookups can point into its
-  buffer, which isn't inherited, crashing it (SIGBUS/SIGSEGV in `_os_log_find`, depending on which
-  threads made vCPUs before). `respawn` starts host processes with `OS_ACTIVITY_MODE=disable`, makes
-  libtrace read it (it only does on first use), then puts back what the embedder's environment had.
-  libtrace starts over in a fork's child, so each child turns it off again, or its own forks crash.
+- **The parent's os_log names.** libtrace caches os_log objects by subsystem and category, but
+  keeps their names in the firehose buffer (its shared memory with logd), which libdispatch maps
+  `VM_INHERIT_NONE`. In a fork's child the cache is still there and the buffer isn't, so the first
+  `os_log_create` whose lookup passes one of the parent's objects reads from where the buffer was:
+  SIGSEGV if nothing's there now, SIGBUS if something unreadable is, nothing if the child's own new
+  buffer landed there first. Any program that logs, forks and creates a log in the child can hit
+  this (os_log isn't async-signal-safe, so it's not meant to work), and Hypervisor.framework creates
+  one for each vCPU. `fork_host` makes appbox's buffer `VM_INHERIT_COPY` for the fork, so the child
+  has a copy of the names (logd never sees it: the child gets its own buffer), and puts it back in
+  the parent.
 - **A fresh host thread.** Rust's std parks threads with dispatch semaphores on Apple platforms. The
   forking thread's has a Mach semaphore the child doesn't have, so its next park crashes the child
   (`BUG IN CLIENT OF LIBDISPATCH: Use-after-free of dispatch_semaphore_t`). The child carries on in

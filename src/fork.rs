@@ -14,8 +14,8 @@
 //! parent's aren't there.
 //!
 //! The child needs two things from the host process that a plain fork doesn't give it:
-//! - os_log turned off from the process's start (see `respawn`): otherwise Hypervisor.framework
-//!   crashes it creating a vCPU, in libtrace, whose memory the child doesn't inherit.
+//! - The names of the parent's os_log objects, which creating a vCPU looks up (see
+//!   [`FirehoseBuffer`]).
 //! - A host thread that has never parked to carry on with (see [`resume_child`]).
 //!
 //! This is deliberately pessimistic: stopping the world and tearing down the whole VM (in the
@@ -34,7 +34,7 @@ use crate::trap::DefaultTrapHandler;
 use crate::vm::{SuspendedVm, VmManager};
 
 /// The host process's side of a fork.
-enum Side {
+pub(crate) enum Side {
     Parent(nix::unistd::Pid),
     Child,
 }
@@ -57,10 +57,7 @@ pub(crate) fn fork(vm: VmManager, handler: &mut DefaultTrapHandler) -> Result<Fo
             debug!("thread {forker} forked child {child}");
             Returned::ok(child.as_raw() as u64)
         }
-        Ok(Side::Child) => {
-            crate::respawn::turn_os_log_off_again();
-            return Ok(Forked::Child(suspended));
-        }
+        Ok(Side::Child) => return Ok(Forked::Child(suspended)),
         Err(errno) => Returned::errno(errno as i32),
     };
     Ok(Forked::Parent(resume(suspended, handler, returned)?, returned))
@@ -108,8 +105,75 @@ fn resume(
     Ok(vm)
 }
 
+/// Activity Tracing's VM tag, which the firehose buffer has.
+const VM_MEMORY_GENEALOGY: u32 = 78;
+
+unsafe extern "C" {
+    // libdispatch SPI (os/voucher_activity_private.h): the part of this process's firehose buffer
+    // that libtrace keeps its os_log objects' names in.
+    fn voucher_activity_get_metadata_buffer(length: *mut usize) -> *mut std::ffi::c_void;
+}
+
+/// This process's firehose buffer (os_log's shared memory with logd), made inherited by a fork's
+/// child.
+///
+/// libtrace caches the os_log objects `os_log_create` makes, in a hash table looked up by
+/// subsystem and category, but keeps their names in the firehose buffer. libdispatch maps that
+/// `VM_INHERIT_NONE` and makes a new one in a fork's child when it's next used, but the cache is
+/// ordinary memory, inherited as is. So in the child, the first `os_log_create` whose lookup
+/// passes one of the parent's objects reads a name from where the parent's buffer was: a
+/// SIGSEGV if nothing's there, a SIGBUS if something unreadable is (e.g. a guard page), and
+/// nothing at all if the child's new buffer happened to land there first. Hypervisor.framework
+/// makes an os_log object for each vCPU it creates, with the same name each time, so the child's
+/// first vCPU crashes in `_os_log_find` depending on what the child mapped since the fork.
+///
+/// This isn't Hypervisor.framework's or appbox's doing: any program that uses os_log, forks, and
+/// calls `os_log_create` in the child crashes the same way. Only async-signal-safe functions are
+/// supported between fork and exec, which os_log isn't, so it's ours to deal with.
+///
+/// Inheriting a copy of the buffer keeps the parent's names readable in the child. Its own
+/// buffer is a new one, so logd never sees the copy.
+struct FirehoseBuffer {
+    start: u64,
+    size: u64,
+}
+
+impl FirehoseBuffer {
+    /// Makes this process's firehose buffer inherited by a fork's child, if there is one (there
+    /// isn't with os_log off, e.g. `OS_ACTIVITY_MODE=disable`).
+    fn inherit() -> Option<Self> {
+        let mut length = 0;
+        let metadata = unsafe { voucher_activity_get_metadata_buffer(&mut length) } as u64;
+        if metadata == 0 {
+            return None;
+        }
+        let (start, size, info) = crate::mach::region_info(metadata)?;
+        if start > metadata || info.user_tag != VM_MEMORY_GENEALOGY {
+            debug!("os_log metadata at {metadata:#x} isn't in a firehose buffer");
+            return None;
+        }
+        Self::set_inheritance(start, size, crate::mach::VM_INHERIT_COPY);
+        Some(Self { start, size })
+    }
+
+    /// Back to not being inherited, as libdispatch maps it, once the parent has forked. The child
+    /// leaves its copy inherited, since its os_log objects' names stay there, for its own forks.
+    fn restore(self) {
+        Self::set_inheritance(self.start, self.size, crate::mach::VM_INHERIT_NONE);
+    }
+
+    fn set_inheritance(start: u64, size: u64, inheritance: u32) {
+        let kr = unsafe {
+            crate::mach::mach_vm_inherit(nix::libc::mach_task_self(), start, size, inheritance)
+        };
+        if kr != crate::mach::KERN_SUCCESS {
+            debug!("mach_vm_inherit({start:#x}+{size:#x}, {inheritance}): {kr:#x}");
+        }
+    }
+}
+
 /// Forks the host process, which must have no VM or vCPUs.
-fn fork_host() -> Result<Side, nix::errno::Errno> {
+pub(crate) fn fork_host() -> Result<Side, nix::errno::Errno> {
     assert!(
         crate::vm::no_vm(),
         "forking with a VM or vCPU would panic the kernel"
@@ -121,7 +185,14 @@ fn fork_host() -> Result<Side, nix::errno::Errno> {
     let _stdout = std::io::stdout().lock();
     let _stderr = std::io::stderr().lock();
     let _unmapped = crate::vm::lock_unmapped_host_memory();
-    match unsafe { nix::unistd::fork() }? {
+    let firehose = FirehoseBuffer::inherit();
+    let forked = unsafe { nix::unistd::fork() };
+    if let Some(firehose) = firehose {
+        if !matches!(forked, Ok(nix::unistd::ForkResult::Child)) {
+            firehose.restore();
+        }
+    }
+    match forked? {
         nix::unistd::ForkResult::Parent { child } => Ok(Side::Parent(child)),
         nix::unistd::ForkResult::Child => Ok(Side::Child),
     }
