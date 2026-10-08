@@ -1557,6 +1557,10 @@ impl DefaultTrapHandler {
                         cflags = 0;
                         handled = true;
                     }
+                    // mach_vm_deferred_reclamation_buffer_allocate (4822) is forwarded as is, and
+                    // fails: the host's malloc already has the task's only reclamation ring, so
+                    // the guest's xzone malloc goes without one (and says so on a terminal). See
+                    // docs/tricks.md for why that's left alone.
                     _ => {}
                 }
             }

@@ -65,6 +65,42 @@ collided, and only about 20% of processes had room for both.
   guest maps its heap there, it's allowed to overwrite the placeholder, exactly once.
 - As a bonus, the host's layout is deterministic, which record/replay needs.
 
+### "xzm: failed to initialize deferred reclamation buffer" (left alone)
+
+Guests print this at startup when their stderr is a terminal (libmalloc reports to stderr only
+then, and to the system log always):
+
+```
+ls(…) malloc: xzm: failed to initialize deferred reclamation buffer [6] (null) (step 1)
+```
+
+xzone malloc asks the kernel for a deferred reclamation ring (`mach_vm_reclaim_ring_allocate`,
+the `mach_vm_deferred_reclamation_buffer_allocate` MIG routine, 4822). That's memory shared with
+the kernel where malloc queues freed ranges, which the kernel deallocates (or marks reusable)
+later, when it decides to. XNU allows one ring per task, and guest and host are one task: the
+host's own malloc took it before `main`, so the guest's request fails with
+`VM_RECLAIM_RESOURCE_SHORTAGE` (`[6]`; "tried to overwrite existing reclaim buffer" in
+`vm_reclaim.c`). A second `mach_vm_reclaim_ring_allocate` in any native process fails the same
+way.
+
+Nothing breaks: the guest's xzm carries on without a ring, giving freed memory back right away
+instead of deferring it. That's also the safer state for appbox. With a ring, the kernel would
+unmap guest memory behind appbox's back, bypassing its bookkeeping of what's mapped 1:1 into the
+VM, and would update the ring's indices asynchronously, which record/replay can't reproduce.
+
+So it's left as is. Ways out, none worth it for a message:
+- `MallocDeferredReclaim=0` only works on development builds of macOS. `MallocSpaceEfficient=1`
+  turns the ring off, but changes much more of malloc's behavior. Either would also show up in
+  the guest's environment.
+- Freeing the ring for the guest (turning it off in the host's malloc) brings back the
+  asynchronous unmapping above.
+- Emulating the ring: appbox answers the allocate, flush, resize and query routines, plus
+  `mach_vm_reclaim_update_kernel_accounting_trap` (Mach trap 63), with a ring in guest memory
+  the kernel never sees, and reclaims entries itself when the guest flushes. That would be
+  faithful and deterministic, but the ring's header is a private layout that changes between
+  releases (on macOS 27, `sampling_period_abs` is at 0x40, not where the latest public XNU puts
+  it), so it would have to be pinned per macOS version.
+
 ### Other address-space squatting
 
 - **Fixed mapping pool:** guest `mmap`s without a fixed address are placed from a pool appbox
