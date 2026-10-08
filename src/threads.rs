@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::applevisor as av;
-use crate::signals::Pending;
+use crate::signals::{Pending, ThreadSignals};
 use crate::threading::ThreadingModel;
 use crate::trap::forward_syscall;
 use crate::workq::EventSource;
@@ -213,8 +213,8 @@ struct Thread {
     proxy: Proxy,
     tsd: u64,
     state: State,
-    /// Its signal mask, as the guest set it (its proxy's is the same, see crate::signals).
-    sigmask: u32,
+    /// Its signal state (its mask is its proxy's too, see crate::signals).
+    sig: ThreadSignals,
     /// Signals its proxy caught, to deliver to it.
     signals: Arc<Pending>,
     /// In parallel: where the thread's host thread waits.
@@ -316,7 +316,7 @@ impl Threads {
                 proxy,
                 tsd,
                 state,
-                sigmask,
+                sig: ThreadSignals::new(sigmask),
                 signals,
                 mailbox,
             },
@@ -448,16 +448,30 @@ impl Threads {
         }
     }
 
-    /// Thread `id`'s signal mask (see [`Thread::sigmask`]).
+    /// Thread `id`'s signal mask.
     pub(crate) fn sigmask(&self, id: ThreadId) -> u32 {
-        self.threads.get(&id).map_or(0, |thread| thread.sigmask)
+        self.threads.get(&id).map_or(0, |thread| thread.sig.mask)
     }
 
     /// Sets thread `id`'s signal mask, which its proxy's must be set to as well.
     pub(crate) fn set_sigmask(&mut self, id: ThreadId, mask: u32) {
         if let Some(thread) = self.threads.get_mut(&id) {
-            thread.sigmask = mask & !crate::signals::CANT_MASK;
+            thread.sig.mask = mask & !crate::signals::CANT_MASK;
         }
+    }
+
+    /// Thread `id`'s signal state.
+    pub(crate) fn thread_signals(&self, id: ThreadId) -> Option<&ThreadSignals> {
+        self.threads.get(&id).map(|thread| &thread.sig)
+    }
+
+    pub(crate) fn thread_signals_mut(&mut self, id: ThreadId) -> Option<&mut ThreadSignals> {
+        self.threads.get_mut(&id).map(|thread| &mut thread.sig)
+    }
+
+    /// Every thread's id.
+    pub(crate) fn ids(&self) -> Vec<ThreadId> {
+        self.threads.keys().copied().collect()
     }
 
     /// The signals caught for thread `id`.
@@ -612,7 +626,7 @@ impl Threads {
         self.kevents_pending.clear();
         // A new process has nothing pending, and the parent's proxy may be catching for it still.
         let signals = Arc::new(Pending::new());
-        let proxy = Proxy::spawn(id, thread.sigmask, signals.clone())?;
+        let proxy = Proxy::spawn(id, thread.sig.mask, signals.clone())?;
         std::mem::forget(std::mem::replace(&mut thread.signals, signals));
         std::mem::forget(std::mem::replace(&mut thread.proxy, proxy));
         let mailbox = self.new_mailbox(id);

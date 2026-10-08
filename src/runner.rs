@@ -84,6 +84,38 @@ impl GuestThread {
         delivery
     }
 
+    /// Delivers `fault`'s signal to the guest's handler for it, if it has one (see
+    /// crate::signals).
+    pub(crate) fn deliver_fault(
+        &mut self,
+        vm: &mut VmManager,
+        fault: &crate::guest::GuestFault,
+    ) -> Result<Option<crate::signals::SignalDelivery>> {
+        let mut handler = self.handler();
+        if self.mailbox.is_some() {
+            handler.threads.set_current(self.id);
+        }
+        let shared = vm.shared().clone();
+        let delivery = handler.deliver_fault(&vm.vcpu, &mut shared.vma(), fault);
+        delivery
+    }
+
+    /// Delivers `sig` with `info` to the thread, for an embedder (see crate::signals).
+    pub(crate) fn inject_signal(
+        &self,
+        vm: &mut VmManager,
+        sig: i32,
+        info: [u8; crate::signals::SIGINFO_SIZE],
+    ) -> Result<Option<crate::signals::SignalDelivery>> {
+        let mut handler = self.handler();
+        if self.mailbox.is_some() {
+            handler.threads.set_current(self.id);
+        }
+        let shared = vm.shared().clone();
+        let delivery = handler.inject_signal(&vm.vcpu, &mut shared.vma(), sig, info);
+        delivery
+    }
+
     /// Handles a syscall (see [`TrapHandler::handle_syscall`]). In parallel, a syscall that
     /// blocks (in the host, or one appbox emulates) returns once it's done, with its result
     /// already in the thread's registers.

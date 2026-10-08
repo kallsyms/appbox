@@ -39,6 +39,7 @@ use nix::libc;
 use crate::applevisor as av;
 use crate::hyperpom::memory::VirtMemAllocator;
 use crate::syscalls;
+use crate::guest::{FaultKind, GuestFault};
 use crate::threads::{Registers, ThreadId};
 use crate::trap::{read_guest, DefaultTrapHandler, PSTATE_MODE_MASK, SIG_DFL, SIG_IGN};
 
@@ -89,7 +90,7 @@ pub(crate) fn ignored_by_default(sig: i32) -> bool {
 }
 
 /// `sizeof(siginfo_t)`.
-pub(crate) const SIGINFO_SIZE: usize = 104;
+pub const SIGINFO_SIZE: usize = 104;
 
 /// Signals caught for a guest thread (or, see [`PROCESS`], the process), not yet delivered.
 pub(crate) struct Pending {
@@ -184,6 +185,15 @@ pub(crate) fn catch_for(pending: &Pending) {
 
 /// The write end of [`pump`]'s pipe, or -1 before there is one.
 static WAKE: AtomicI32 = AtomicI32::new(-1);
+
+/// Has [`pump`] look again at what's held for the process.
+pub(crate) fn poke_pump() {
+    let wake = WAKE.load(Ordering::SeqCst);
+    if wake >= 0 {
+        let byte = 0u8;
+        unsafe { libc::write(wake, &byte as *const u8 as *const libc::c_void, 1) };
+    }
+}
 
 /// The host's handler for every signal the guest catches. Async-signal-safe.
 extern "C" fn on_signal(sig: libc::c_int, info: *mut libc::siginfo_t, _uctx: *mut libc::c_void) {
@@ -445,6 +455,9 @@ const UC_MCSIZE: usize = 40;
 const UC_MCONTEXT: usize = 48;
 // Offsets in the mcontext: exception state (16 bytes), thread state (x0-x28, fp, lr, sp, pc,
 // cpsr, flags), then NEON state (v0-v31, fpsr, fpcr).
+const MC_FAR: usize = 0;
+const MC_ESR: usize = 8;
+const MC_EXCEPTION: usize = 12;
 const MC_X: usize = 16;
 const MC_FP: usize = MC_X + 232;
 const MC_LR: usize = MC_FP + 8;
@@ -488,10 +501,19 @@ pub(crate) fn parse_ucontext(uc: &[u8; UCONTEXT_SIZE as usize]) -> (bool, u32, O
     (word(UC_ONSTACK) & 1 != 0, word(UC_SIGMASK), mcontext)
 }
 
-/// An mcontext holding `regs`.
-pub(crate) fn mcontext(regs: &crate::threads::Registers) -> [u8; MCONTEXT_SIZE as usize] {
+/// An mcontext holding `regs`, and the exception state (fault address, syndrome and Mach
+/// exception) if a fault's.
+pub(crate) fn mcontext(
+    regs: &crate::threads::Registers,
+    exception: Option<(u64, u32, u32)>,
+) -> [u8; MCONTEXT_SIZE as usize] {
     let mut mc = [0u8; MCONTEXT_SIZE as usize];
     let mut put = |at: usize, bytes: &[u8]| mc[at..at + bytes.len()].copy_from_slice(bytes);
+    if let Some((far, esr, exception)) = exception {
+        put(MC_FAR, &far.to_le_bytes());
+        put(MC_ESR, &esr.to_le_bytes());
+        put(MC_EXCEPTION, &exception.to_le_bytes());
+    }
     for (i, x) in regs.x[..29].iter().enumerate() {
         put(MC_X + i * 8, &x.to_le_bytes());
     }
@@ -531,23 +553,172 @@ pub(crate) fn restore_mcontext(mc: &[u8; MCONTEXT_SIZE as usize], regs: &mut cra
 }
 
 
-/// A signal delivered to a guest thread: it's now running the handler (see [`crate::guest::Hooks::signal`]).
+/// A guest thread's alternate signal stack (`stack_t`), as xnu keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AltStack {
+    pub sp: u64,
+    pub size: u64,
+    /// `SS_DISABLE`, and `SS_ONSTACK` while a handler runs on it.
+    pub flags: i32,
+}
+
+impl Default for AltStack {
+    fn default() -> Self {
+        Self {
+            sp: 0,
+            size: 0,
+            flags: SS_DISABLE,
+        }
+    }
+}
+
+/// A guest thread's signal state, as xnu keeps it in the thread's uthread.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ThreadSignals {
+    /// Its mask (its proxy's too, but in sigsuspend, where the kernel uses the one it waits with).
+    pub mask: u32,
+    /// From sigsuspend until a signal's delivered (or its next syscall): the mask it waited with,
+    /// `mask` being what it goes back to (xnu's `UT_SAS_OLDMASK`).
+    pub suspended: Option<u32>,
+    pub altstack: AltStack,
+    /// What its sigreturn tokens are made with, drawn anew whenever none are outstanding.
+    pub token_secret: u64,
+    pub pending_sigreturns: u32,
+}
+
+impl ThreadSignals {
+    pub(crate) fn new(mask: u32) -> Self {
+        Self {
+            mask: mask & !CANT_MASK,
+            ..Default::default()
+        }
+    }
+
+    /// What it blocks now.
+    pub(crate) fn effective_mask(&self) -> u32 {
+        self.suspended.unwrap_or(self.mask)
+    }
+}
+
+/// Whether sigreturn checks its token (xnu's `ps_sigreturn_validation`): the process's first
+/// sigaction decides, by whether it has `SA_VALIDATE_SIGRETURN_FROM_SIGTRAMP` (as libsystem's
+/// does), and exec starts over. Until then it's checked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SigreturnValidation {
+    #[default]
+    Default,
+    Enabled,
+    Disabled,
+}
+
+/// Draws the secrets sigreturn tokens are made with (splitmix64), from a seed, so that a
+/// recording's replay can draw the same ones (see [`crate::guest::GuestBuilder::signal_seed`]).
+#[derive(Clone, Debug)]
+pub(crate) struct TokenSecrets(u64);
+
+impl TokenSecrets {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub(crate) fn random() -> Self {
+        let mut seed = [0u8; 8];
+        unsafe { libc::getentropy(seed.as_mut_ptr() as *mut libc::c_void, seed.len()) };
+        Self(u64::from_le_bytes(seed))
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+/// Why a signal was delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalCause {
+    /// Sent to the process or the thread, and caught by the host for the guest.
+    Sent,
+    /// The guest's own fault (see [`crate::guest::GuestFault`]).
+    Fault,
+    /// An embedder's (see [`crate::guest::ThreadCx::deliver_signal`]).
+    Injected,
+}
+
+/// A signal delivered to a guest thread, which is now at the start of libsystem's trampoline,
+/// which calls the handler (see [`crate::guest::Hooks::signal`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignalDelivery {
     pub signal: i32,
-    /// The guest's handler, which libsystem's trampoline (where the thread is) calls.
+    /// The guest's handler.
     pub handler: u64,
+    /// The `siginfo_t` it gets.
+    pub info: [u8; SIGINFO_SIZE],
+    /// The thread's registers where the signal interrupted it, which sigreturn goes back to.
+    pub interrupted: Registers,
+    pub cause: SignalCause,
 }
 
 const SIG_SETMASK: u64 = libc::SIG_SETMASK as u64;
 /// `stack_t`: `ss_sp`, `ss_size`, `ss_flags`.
 const STACK_T_SIZE: usize = 24;
 const SS_DISABLE: i32 = 4;
+/// The smallest alternate stack xnu takes (`OLDMINSIGSTKSZ`).
+const MIN_ALTSTACK_SIZE: u64 = 8 * 1024;
+/// xnu's `SA_USERSPACE_MASK` flags that sigaction reports back, besides `SA_NOCLDSTOP` and
+/// `SA_NOCLDWAIT` (only for `SIGCHLD`).
+const REPORTED_FLAGS: i32 =
+    libc::SA_ONSTACK | libc::SA_RESTART | libc::SA_SIGINFO | libc::SA_NODEFER;
+
+// Mach exception types, for the mcontext's exception state.
+const EXC_BAD_ACCESS: u32 = 1;
+const EXC_BAD_INSTRUCTION: u32 = 2;
+const EXC_ARITHMETIC: u32 = 3;
+const EXC_BREAKPOINT: u32 = 6;
+
+/// A `siginfo_t`.
+fn siginfo(sig: i32, code: i32, addr: u64, sp: u64) -> [u8; SIGINFO_SIZE] {
+    let mut info = [0u8; SIGINFO_SIZE];
+    info[0..4].copy_from_slice(&sig.to_le_bytes());
+    info[8..12].copy_from_slice(&code.to_le_bytes());
+    info[24..32].copy_from_slice(&addr.to_le_bytes());
+    // xnu's sendsig puts the stack pointer in the first pad word.
+    info[48..56].copy_from_slice(&sp.to_le_bytes());
+    info
+}
+
+/// What the kernel delivers for a guest's fault: the signal, its info (as xnu's arm sendsig fills
+/// it in: SIGSEGV is always SEGV_ACCERR and SIGBUS BUS_ADRALN, both at the fault address, others
+/// at the pc) and the mcontext's exception state (fault address, syndrome, Mach exception).
+fn fault_signal(fault: &GuestFault, sp: u64) -> (i32, [u8; SIGINFO_SIZE], (u64, u32, u32)) {
+    let far = fault.address.unwrap_or(fault.pc);
+    let (sig, code, addr, exception) = match fault.kind {
+        FaultKind::DataAbort | FaultKind::InstructionAbort | FaultKind::Other => {
+            // SEGV_ACCERR.
+            (libc::SIGSEGV, 2, far, EXC_BAD_ACCESS)
+        }
+        // BUS_ADRALN.
+        FaultKind::Alignment => (libc::SIGBUS, 1, far, EXC_BAD_ACCESS),
+        // ILL_ILLTRP.
+        FaultKind::UndefinedInstruction => (libc::SIGILL, 2, fault.pc, EXC_BAD_INSTRUCTION),
+        FaultKind::FloatingPoint => (libc::SIGFPE, 0, fault.pc, EXC_ARITHMETIC),
+        FaultKind::Trap => (libc::SIGTRAP, 0, fault.pc, EXC_BREAKPOINT),
+    };
+    debug_assert_eq!(sig, fault.signal() as i32);
+    (sig, siginfo(sig, code, addr, sp), (far, fault.syndrome as u32, exception))
+}
 
 impl DefaultTrapHandler {
     /// Sets thread `id`'s signal mask, and its proxy's.
     fn set_sigmask(&mut self, id: ThreadId, mask: u32) -> Result<()> {
         self.threads.set_sigmask(id, mask);
+        self.set_proxy_mask(id)
+    }
+
+    /// Makes thread `id`'s proxy's mask its own.
+    fn set_proxy_mask(&mut self, id: ThreadId) -> Result<()> {
         let mask = self.threads.sigmask(id);
         let mut args = [0u64; 16];
         args[0] = SIG_SETMASK;
@@ -558,7 +729,7 @@ impl DefaultTrapHandler {
     }
 
     /// `sigprocmask` or `__pthread_sigmask(how, set, oset)` (the same on Darwin: the calling
-    /// thread's mask), on the guest thread's mask as appbox tracks it, and its proxy's.
+    /// thread's mask), as xnu's: `oset` gets the old mask, unless `how` isn't valid.
     pub(crate) fn emulate_sigmask(
         &mut self,
         vma: &mut VirtMemAllocator,
@@ -583,169 +754,173 @@ impl DefaultTrapHandler {
         } else {
             None
         };
-        if oset != 0 && vma.write(oset, &old.to_le_bytes()).is_err() {
-            return Ok(Err(libc::EFAULT));
-        }
         if let Some(new) = new {
             // Signals it unblocks that are pending on the host are caught (by its proxy) as this
-            // returns, and delivered before the thread runs on.
+            // returns, and those appbox holds are delivered before the thread runs on.
             self.set_sigmask(id, new)?;
+        }
+        if oset != 0 && vma.write(oset, &old.to_le_bytes()).is_err() {
+            return Ok(Err(libc::EFAULT));
         }
         Ok(Ok(()))
     }
 
+    /// `sigaltstack(nss, oss)`, on the thread's alternate stack as appbox keeps it (the host
+    /// never runs a handler on it), with xnu's checks.
+    pub(crate) fn emulate_sigaltstack(
+        &mut self,
+        vma: &mut VirtMemAllocator,
+        nss: u64,
+        oss: u64,
+    ) -> std::result::Result<(), i32> {
+        let id = self.threads.current();
+        let current = self.threads.thread_signals(id).map(|s| s.altstack).unwrap_or_default();
+        if oss != 0 {
+            let mut raw = [0u8; STACK_T_SIZE];
+            raw[0..8].copy_from_slice(&current.sp.to_le_bytes());
+            raw[8..16].copy_from_slice(&current.size.to_le_bytes());
+            raw[16..20].copy_from_slice(&current.flags.to_le_bytes());
+            vma.write(oss, &raw).map_err(|_| libc::EFAULT)?;
+        }
+        if nss == 0 {
+            return Ok(());
+        }
+        let mut raw = [0u8; STACK_T_SIZE];
+        read_guest(vma, nss, &mut raw).ok_or(libc::EFAULT)?;
+        let new = AltStack {
+            sp: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            size: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            flags: i32::from_le_bytes(raw[16..20].try_into().unwrap()),
+        };
+        if new.flags & !SS_DISABLE != 0 {
+            return Err(libc::EINVAL);
+        }
+        let on = current.flags & SS_ONSTACK != 0;
+        let altstack = if new.flags & SS_DISABLE != 0 {
+            if on {
+                return Err(libc::EINVAL);
+            }
+            AltStack {
+                flags: new.flags,
+                ..current
+            }
+        } else {
+            if on {
+                return Err(libc::EPERM);
+            }
+            if new.size < MIN_ALTSTACK_SIZE {
+                return Err(libc::ENOMEM);
+            }
+            new
+        };
+        if let Some(signals) = self.threads.thread_signals_mut(id) {
+            signals.altstack = altstack;
+        }
+        Ok(())
+    }
+
+    /// Writes the guest's action for `sig` as xnu's sigaction reports it: its handler, mask and
+    /// the flags the kernel keeps (not `SA_RESETHAND`).
+    pub(crate) fn report_sigaction(
+        &self,
+        vma: &mut VirtMemAllocator,
+        sig: usize,
+        osa: u64,
+    ) -> std::result::Result<(), i32> {
+        let action = self.signals[sig];
+        let mut flags = action.flags & REPORTED_FLAGS;
+        if sig == libc::SIGCHLD as usize {
+            flags |= action.flags & (libc::SA_NOCLDSTOP | libc::SA_NOCLDWAIT);
+        }
+        // struct sigaction: handler, mask, flags.
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&action.handler.to_le_bytes());
+        raw[8..12].copy_from_slice(&(action.mask & !CANT_MASK).to_le_bytes());
+        raw[12..16].copy_from_slice(&flags.to_le_bytes());
+        vma.write(osa, &raw).map(|_| ()).map_err(|_| libc::EFAULT)
+    }
+
+    /// After the guest's action for `sig` changed: like xnu, the process's first sigaction
+    /// decides whether sigreturn tokens are checked, and a signal now ignored is no longer
+    /// pending.
+    pub(crate) fn sigaction_changed(&mut self, sig: i32, validate_sigreturn: bool) {
+        if self.sigreturn_validation == SigreturnValidation::Default {
+            self.sigreturn_validation = if validate_sigreturn {
+                SigreturnValidation::Enabled
+            } else {
+                SigreturnValidation::Disabled
+            };
+        }
+        let action = &self.signals[sig as usize];
+        let ignored = action.handler == SIG_IGN
+            || (action.handler == SIG_DFL && ignored_by_default(sig));
+        if ignored {
+            PROCESS.take(bit(sig));
+            for id in self.threads.ids() {
+                if let Some(signals) = self.threads.signals(id) {
+                    signals.take(bit(sig));
+                }
+            }
+        }
+        self.update_restarting_signals();
+    }
+
     /// `sigreturn(uctx, infostyle, token)`, which libsystem's trampoline makes once a handler
-    /// returns: puts the thread's registers and mask back from the frame [`Self::deliver_signal`]
-    /// made. On success, the thread (on `vcpu`) is ready to carry on where it was.
+    /// returns: puts the thread's registers, mask and alternate stack state back from the frame
+    /// [`Self::deliver`] made, checking the token as xnu does. On success, the thread (on `vcpu`)
+    /// is ready to carry on where it was.
     pub(crate) fn emulate_sigreturn(
         &mut self,
         vcpu: &av::Vcpu,
         vma: &mut VirtMemAllocator,
         uctx: u64,
         infostyle: u64,
+        token: u64,
     ) -> Result<std::result::Result<(), i32>> {
-        // Only whether the thread is on its alternate stack, which appbox works out from its
-        // stack pointer instead.
+        let id = self.threads.current();
+        // Only whether it's on its alternate stack (e.g. for siglongjmp out of a handler).
         if infostyle == UC_SET_ALT_STACK || infostyle == UC_RESET_ALT_STACK {
+            if let Some(signals) = self.threads.thread_signals_mut(id) {
+                if infostyle == UC_SET_ALT_STACK {
+                    signals.altstack.flags |= SS_ONSTACK;
+                } else {
+                    signals.altstack.flags &= !SS_ONSTACK;
+                }
+            }
             return Ok(Ok(()));
         }
         let mut uc = [0u8; UCONTEXT_SIZE as usize];
         if read_guest(vma, uctx, &mut uc).is_none() {
             return Ok(Err(libc::EFAULT));
         }
-        let (_onstack, mask, Some(mcontext_addr)) = parse_ucontext(&uc) else {
+        let (onstack, mask, Some(mcontext_addr)) = parse_ucontext(&uc) else {
             return Ok(Err(libc::EINVAL));
         };
         let mut mc = [0u8; MCONTEXT_SIZE as usize];
         if read_guest(vma, mcontext_addr, &mut mc).is_none() {
             return Ok(Err(libc::EFAULT));
         }
+        let Some(signals) = self.threads.thread_signals_mut(id) else {
+            return Ok(Err(libc::EINVAL));
+        };
+        if onstack {
+            signals.altstack.flags |= SS_ONSTACK;
+        } else {
+            signals.altstack.flags &= !SS_ONSTACK;
+        }
+        if token != uctx ^ signals.token_secret
+            && self.sigreturn_validation != SigreturnValidation::Disabled
+        {
+            debug!("thread {id}'s sigreturn token {token:#x} doesn't match");
+            return Ok(Err(libc::EINVAL));
+        }
+        signals.pending_sigreturns = signals.pending_sigreturns.saturating_sub(1);
         // As the syscall would leave it, then as the frame says.
         let mut regs = Registers::save_at_syscall(vcpu)?;
         restore_mcontext(&mc, &mut regs);
         regs.restore(vcpu)?;
-        let id = self.threads.current();
         self.set_sigmask(id, mask)?;
         Ok(Ok(()))
-    }
-
-    /// Thread `id`'s alternate signal stack, if it has one enabled: its base and size.
-    fn alternate_stack(&self, id: ThreadId) -> Result<Option<(u64, u64)>> {
-        let mut ss = [0u8; STACK_T_SIZE];
-        let mut args = [0u64; 16];
-        args[1] = ss.as_mut_ptr() as u64;
-        let ret = self
-            .threads
-            .run_on_proxy(id, syscalls::SYS_sigaltstack, &args)?;
-        let flags = i32::from_le_bytes(ss[16..20].try_into().unwrap());
-        if ret.2 & (1 << 29) != 0 || flags & SS_DISABLE != 0 {
-            return Ok(None);
-        }
-        let base = u64::from_le_bytes(ss[0..8].try_into().unwrap());
-        let size = u64::from_le_bytes(ss[8..16].try_into().unwrap());
-        Ok(Some((base, size)))
-    }
-
-    /// Delivers a signal caught for the thread on `vcpu` (if any), as xnu's sendsig does: puts
-    /// a frame on its stack and has it run libsystem's trampoline, which calls the handler. Only
-    /// at EL0: in appbox's exception vectors (on the way to a syscall), part of the thread's state
-    /// is in EL1 registers, and it gets there soon enough.
-    ///
-    /// A signal its proxy caught is delivered whatever the thread's mask is now: the kernel
-    /// only lets a thread catch what it doesn't block at the time, e.g. during sigsuspend, whose
-    /// mask is gone again by now. Several caught at once nest, one per call.
-    pub(crate) fn deliver_signal(
-        &mut self,
-        vcpu: &av::Vcpu,
-        vma: &mut VirtMemAllocator,
-    ) -> Result<Option<SignalDelivery>> {
-        if vcpu.get_reg(av::Reg::CPSR)? & PSTATE_MODE_MASK != 0 {
-            return Ok(None);
-        }
-        let id = self.threads.current();
-        let mask = self.threads.sigmask(id);
-        let caught = self.threads.signals(id).and_then(|signals| signals.take(!0));
-        let Some((sig, mut info)) = caught.or_else(|| PROCESS.take(!mask)) else {
-            return Ok(None);
-        };
-        let action = self.signals[sig as usize];
-        match action.handler {
-            SIG_IGN => return Ok(None),
-            SIG_DFL => {
-                // Changed since it was caught.
-                if !ignored_by_default(sig) {
-                    unsafe {
-                        libc::signal(sig, libc::SIG_DFL);
-                        libc::kill(libc::getpid(), sig);
-                    }
-                }
-                return Ok(None);
-            }
-            _ => {}
-        }
-
-        let mut regs = Registers::save(vcpu)?;
-        let alternate = if action.flags & libc::SA_ONSTACK != 0 {
-            self.alternate_stack(id)?
-        } else {
-            None
-        };
-        let on_alternate =
-            alternate.is_some_and(|(base, size)| (base..base + size).contains(&regs.sp));
-        let (sp, stack_size) = match alternate {
-            Some((base, size)) if !on_alternate => (base + size, size),
-            _ => (regs.sp, 0),
-        };
-        let frame = (sp - FRAME_SIZE - REDZONE) & !15;
-        info[0..4].copy_from_slice(&sig.to_le_bytes());
-        let uc = ucontext(on_alternate, mask, (frame, stack_size), frame + FRAME_MCONTEXT);
-        let mc = mcontext(&regs);
-        let written = vma
-            .write(frame, &info)
-            .and_then(|_| vma.write(frame + FRAME_UCONTEXT, &uc))
-            .and_then(|_| vma.write(frame + FRAME_MCONTEXT, &mc));
-        if written.is_err() {
-            // Natively, a stack it can't be written to kills the process.
-            debug!("can't write signal {sig}'s frame at {frame:#x}");
-            unsafe {
-                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
-                libc::kill(libc::getpid(), libc::SIGSEGV);
-            }
-            return Ok(None);
-        }
-
-        let mut handler_mask = mask | action.mask;
-        if action.flags & libc::SA_NODEFER == 0 {
-            handler_mask |= bit(sig);
-        }
-        self.set_sigmask(id, handler_mask)?;
-        if action.flags & libc::SA_RESETHAND != 0 && sig != libc::SIGILL && sig != libc::SIGTRAP {
-            self.signals[sig as usize] = Default::default();
-            unsafe { libc::signal(sig, libc::SIG_DFL) };
-            self.update_restarting_signals();
-        }
-
-        const NZCV: u64 = 0xf000_0000;
-        regs.x[0] = action.handler;
-        regs.x[1] = if action.flags & libc::SA_SIGINFO != 0 {
-            UC_FLAVOR
-        } else {
-            UC_TRAD
-        };
-        regs.x[2] = sig as u64;
-        regs.x[3] = frame;
-        regs.x[4] = frame + FRAME_UCONTEXT;
-        // sigreturn's token, which appbox doesn't check.
-        regs.x[5] = 0;
-        regs.pc = action.tramp;
-        regs.sp = frame;
-        regs.cpsr &= !NZCV;
-        regs.restore(vcpu)?;
-        debug!("delivering signal {sig} to thread {id}, handler {:#x}", action.handler);
-        Ok(Some(SignalDelivery {
-            signal: sig,
-            handler: action.handler,
-        }))
     }
 
     /// `sigpending(set)`: what the kernel holds for the thread's proxy, and what appbox holds for
@@ -767,6 +942,192 @@ impl DefaultTrapHandler {
             return Ok(Err(libc::EFAULT));
         }
         Ok(Ok(()))
+    }
+
+    /// Delivers a signal caught for the thread on `vcpu` (or for the process) that it doesn't
+    /// block, if there's one. Only at EL0: in appbox's exception vectors (on the way to a
+    /// syscall), part of the thread's state is in EL1 registers, and it gets there soon enough.
+    /// Several pending are delivered one per call, each to the handler of the one before (as
+    /// xnu's postsig does), as far as their masks let them.
+    pub(crate) fn deliver_signal(
+        &mut self,
+        vcpu: &av::Vcpu,
+        vma: &mut VirtMemAllocator,
+    ) -> Result<Option<SignalDelivery>> {
+        if vcpu.get_reg(av::Reg::CPSR)? & PSTATE_MODE_MASK != 0 {
+            return Ok(None);
+        }
+        let id = self.threads.current();
+        let Some(state) = self.threads.thread_signals(id) else {
+            return Ok(None);
+        };
+        let unblocked = !state.effective_mask();
+        let caught = self.threads.signals(id).and_then(|signals| signals.take(unblocked));
+        let Some((sig, info)) = caught.or_else(|| PROCESS.take(unblocked)) else {
+            return Ok(None);
+        };
+        self.deliver(vcpu, vma, sig, info, None, SignalCause::Sent)
+    }
+
+    /// Delivers `fault`'s signal to the guest's handler for it, if it has one it doesn't block (as
+    /// the kernel does; otherwise the fault kills the process).
+    pub(crate) fn deliver_fault(
+        &mut self,
+        vcpu: &av::Vcpu,
+        vma: &mut VirtMemAllocator,
+        fault: &GuestFault,
+    ) -> Result<Option<SignalDelivery>> {
+        let sig = fault.signal() as i32;
+        let action = self.signals[sig as usize];
+        let id = self.threads.current();
+        let blocked = self
+            .threads
+            .thread_signals(id)
+            .is_none_or(|state| state.effective_mask() & bit(sig) != 0);
+        if action.handler == SIG_DFL || action.handler == SIG_IGN || blocked {
+            return Ok(None);
+        }
+        // Back at EL0, at the faulting instruction, if it was taken to the vectors.
+        if vcpu.get_reg(av::Reg::CPSR)? & PSTATE_MODE_MASK != 0 {
+            vcpu.set_reg(av::Reg::PC, vcpu.get_sys_reg(av::SysReg::ELR_EL1)?)?;
+            vcpu.set_reg(av::Reg::CPSR, vcpu.get_sys_reg(av::SysReg::SPSR_EL1)?)?;
+        }
+        let sp = vcpu.get_sys_reg(av::SysReg::SP_EL0)?;
+        let (sig, info, exception) = fault_signal(fault, sp);
+        self.deliver(vcpu, vma, sig, info, Some(exception), SignalCause::Fault)
+    }
+
+    /// Delivers `sig` with `info` to the thread on `vcpu` (at EL0), whatever its mask, for an
+    /// embedder (e.g. replaying one delivered when recording).
+    pub(crate) fn inject_signal(
+        &mut self,
+        vcpu: &av::Vcpu,
+        vma: &mut VirtMemAllocator,
+        sig: i32,
+        info: [u8; SIGINFO_SIZE],
+    ) -> Result<Option<SignalDelivery>> {
+        anyhow::ensure!((1..NSIG as i32).contains(&sig), "no signal {sig}");
+        anyhow::ensure!(
+            vcpu.get_reg(av::Reg::CPSR)? & PSTATE_MODE_MASK == 0,
+            "signals can only be delivered at EL0"
+        );
+        self.deliver(vcpu, vma, sig, info, None, SignalCause::Injected)
+    }
+
+    /// Delivers `sig` to the thread on `vcpu` (at EL0) as xnu's postsig and sendsig do, or does
+    /// its default action if it's not caught.
+    fn deliver(
+        &mut self,
+        vcpu: &av::Vcpu,
+        vma: &mut VirtMemAllocator,
+        sig: i32,
+        mut info: [u8; SIGINFO_SIZE],
+        exception: Option<(u64, u32, u32)>,
+        cause: SignalCause,
+    ) -> Result<Option<SignalDelivery>> {
+        let id = self.threads.current();
+        let action = self.signals[sig as usize];
+        match action.handler {
+            SIG_IGN => return Ok(None),
+            SIG_DFL => {
+                // Its action changed since it was caught.
+                if !ignored_by_default(sig) && cause != SignalCause::Fault {
+                    unsafe {
+                        libc::signal(sig, libc::SIG_DFL);
+                        libc::kill(libc::getpid(), sig);
+                    }
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let Some(state) = self.threads.thread_signals(id).cloned() else {
+            return Ok(None);
+        };
+
+        let regs = Registers::save(vcpu)?;
+        let oonstack = state.altstack.flags & SS_ONSTACK != 0;
+        let switch_stack = action.flags & libc::SA_ONSTACK != 0
+            && state.altstack.flags & SS_DISABLE == 0
+            && !oonstack;
+        let (sp, stack_size) = if switch_stack {
+            (state.altstack.sp + state.altstack.size, state.altstack.size)
+        } else {
+            (regs.sp, 0)
+        };
+        let frame = (sp - FRAME_SIZE - REDZONE) & !15;
+        let uctx = frame + FRAME_UCONTEXT;
+        info[0..4].copy_from_slice(&sig.to_le_bytes());
+        // Back to the mask from before sigsuspend, if it's what this interrupted.
+        let return_mask = state.mask;
+        let uc = ucontext(oonstack, return_mask, (frame, stack_size), frame + FRAME_MCONTEXT);
+        let mc = mcontext(&regs, exception);
+        let written = vma
+            .write(frame, &info)
+            .and_then(|_| vma.write(uctx, &uc))
+            .and_then(|_| vma.write(frame + FRAME_MCONTEXT, &mc));
+        if written.is_err() {
+            // xnu kills a process whose signal frame can't be written.
+            debug!("can't write signal {sig}'s frame at {frame:#x}");
+            unsafe {
+                libc::signal(libc::SIGILL, libc::SIG_DFL);
+                libc::kill(libc::getpid(), libc::SIGILL);
+            }
+            return Ok(None);
+        }
+
+        // The handler runs with what the thread blocked (sigsuspend's mask, if it was in it),
+        // the action's mask, and (unless SA_NODEFER) the signal.
+        let mut handler_mask = state.effective_mask() | action.mask;
+        if action.flags & libc::SA_NODEFER == 0 {
+            handler_mask |= bit(sig);
+        }
+        let token = {
+            let secrets = &mut self.token_secrets;
+            let signals = self.threads.thread_signals_mut(id).expect("the thread exists");
+            if signals.suspended.take().is_some() {
+                suspending(id, None);
+            }
+            if switch_stack {
+                signals.altstack.flags |= SS_ONSTACK;
+            }
+            if signals.pending_sigreturns == 0 {
+                signals.token_secret = secrets.next();
+            }
+            signals.pending_sigreturns += 1;
+            uctx ^ signals.token_secret
+        };
+        self.set_sigmask(id, handler_mask)?;
+        if action.flags & libc::SA_RESETHAND != 0 && sig != libc::SIGILL && sig != libc::SIGTRAP {
+            self.signals[sig as usize] = Default::default();
+            unsafe { libc::signal(sig, libc::SIG_DFL) };
+            self.sigaction_changed(sig, false);
+        }
+
+        const NZCV: u64 = 0xf000_0000;
+        let mut handler_regs = regs.clone();
+        handler_regs.x[0] = action.handler;
+        handler_regs.x[1] = if action.flags & libc::SA_SIGINFO != 0 {
+            UC_FLAVOR
+        } else {
+            UC_TRAD
+        };
+        handler_regs.x[2] = sig as u64;
+        handler_regs.x[3] = frame;
+        handler_regs.x[4] = uctx;
+        handler_regs.x[5] = token;
+        handler_regs.pc = action.tramp;
+        handler_regs.sp = frame;
+        handler_regs.cpsr &= !NZCV;
+        handler_regs.restore(vcpu)?;
+        debug!("delivering signal {sig} ({cause:?}) to thread {id}, handler {:#x}", action.handler);
+        Ok(Some(SignalDelivery {
+            signal: sig,
+            handler: action.handler,
+            info,
+            interrupted: regs,
+            cause,
+        }))
     }
 
     /// Tells the threads which signals the guest wants syscalls restarted after.
@@ -807,7 +1168,7 @@ mod tests {
         regs.q[3] = 0x1234_5678_9abc_def0_1122_3344_5566_7788;
         regs.fpsr = 0x10;
         regs.fpcr = 0x20;
-        let mc = mcontext(&regs);
+        let mc = mcontext(&regs, None);
         let mut back = crate::threads::Registers {
             cpsr: 0x3c0,
             ..Default::default()

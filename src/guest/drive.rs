@@ -544,6 +544,14 @@ impl<'a> Driver<'a> {
     fn fault(&mut self, fault: GuestFault) -> Result<Option<ExitKind>> {
         let (resume, restored) =
             self.hooks(Resume::End(fault.crash()), |hooks, t| hooks.fault(t, &fault))?;
+        // Left to appbox: as natively, the guest's handler for the fault's signal runs, if it has
+        // one it doesn't block.
+        if resume == Resume::End(fault.crash()) && !restored {
+            if let Some(delivery) = self.thread.deliver_fault(self.vm, &fault)? {
+                self.hooks((), |hooks, t| hooks.signal(t, &delivery))?;
+                return Ok(None);
+            }
+        }
         if resume != Resume::End(fault.crash()) && !restored {
             // Retry the instruction, back at EL0 if it had been taken to the vectors.
             let vcpu = &self.vm.vcpu;
@@ -610,6 +618,7 @@ impl<'a> Driver<'a> {
                 match result.exit {
                     ExitKind::Continue => match result.thread_switch {
                         Some(switch) => Outcome::Switched(switch),
+                        None if result.moved => Outcome::Resumed,
                         None => {
                             if result.write_back {
                                 write_syscall_result(

@@ -26,7 +26,7 @@ use nix::sys::signal::Signal;
 
 pub use crate::checkpoint::Checkpoint;
 pub use crate::exec::ExecRequest;
-pub use crate::signals::SignalDelivery;
+pub use crate::signals::{SignalCause, SignalDelivery, SIGINFO_SIZE};
 use crate::hyperpom::crash::ExitKind;
 pub use crate::symbols::Symbolication;
 pub use crate::threading::ThreadingModel;
@@ -279,13 +279,16 @@ pub trait Hooks: Send {
         Ok(Resume::Continue)
     }
 
-    /// At an exception that natively would kill the guest.
+    /// At an exception that natively would raise a signal (see [`GuestFault::signal`]). The
+    /// default, [`Resume::End`] with [`GuestFault::crash`], leaves it to appbox, which does what
+    /// the kernel would: delivers the signal to the guest's handler for it, if it has one it
+    /// doesn't block, and ends the guest otherwise.
     fn fault(&mut self, _t: &mut ThreadCx, fault: &GuestFault) -> Result<Resume> {
         Ok(Resume::End(fault.crash()))
     }
 
-    /// A signal was delivered to the thread: it's at the start of libsystem's trampoline, which
-    /// calls the handler.
+    /// A signal was delivered to the thread (see [`SignalDelivery::cause`]): it's at the start of
+    /// libsystem's trampoline, which calls the handler.
     fn signal(&mut self, _t: &mut ThreadCx, _delivery: &SignalDelivery) -> Result<()> {
         Ok(())
     }
@@ -453,6 +456,8 @@ pub struct GuestBuilder {
     hooks: Vec<Box<dyn Hooks>>,
     scheduler: Option<Box<dyn Scheduler>>,
     count_instructions: bool,
+    catch_host_signals: bool,
+    signal_seed: Option<u64>,
 }
 
 impl GuestBuilder {
@@ -481,8 +486,28 @@ impl GuestBuilder {
         self
     }
 
+    /// Whether signals sent to the guest are caught (by the host, for the guest's handlers) and
+    /// delivered, as they are by default. Without, only faults' and the embedder's (see
+    /// [`ThreadCx::deliver_signal`]) are, e.g. to replay a recording without new ones.
+    pub fn catch_host_signals(mut self, catch: bool) -> Self {
+        self.catch_host_signals = catch;
+        self
+    }
+
+    /// Seeds the secrets sigreturn tokens are made with (random by default), which delivering a
+    /// signal puts in a register: the same seed and deliveries give the same tokens, e.g. to
+    /// replay a recording.
+    pub fn signal_seed(mut self, seed: u64) -> Self {
+        self.signal_seed = Some(seed);
+        self
+    }
+
     pub fn build(self) -> Result<Guest> {
         let mut handler = DefaultTrapHandler::new(self.threading)?;
+        handler.catch_host_signals = self.catch_host_signals;
+        if let Some(seed) = self.signal_seed {
+            handler.token_secrets = crate::signals::TokenSecrets::new(seed);
+        }
         // A guest that parallel threads spawned has them too, whatever was asked for.
         anyhow::ensure!(
             handler.threading() == ThreadingModel::TimeShared || self.scheduler.is_none(),
@@ -562,6 +587,8 @@ impl Guest {
             hooks: Vec::new(),
             scheduler: None,
             count_instructions: false,
+            catch_host_signals: true,
+            signal_seed: None,
         }
     }
 

@@ -7,6 +7,7 @@ use super::{
     Watchpoint,
 };
 use crate::applevisor as av;
+use crate::signals::{SignalDelivery, SIGINFO_SIZE};
 use crate::loader::Loader;
 use crate::runner::GuestThread;
 use crate::trap::DefaultTrapHandler;
@@ -85,6 +86,19 @@ impl ThreadCx<'_> {
 
     fn handler(&self) -> MutexGuard<'_, DefaultTrapHandler> {
         self.thread.handler()
+    }
+
+    /// Delivers signal `signal` with `info` (a `siginfo_t`) to the thread, as the kernel would
+    /// have one sent to it, whatever its mask: it's then at the start of its handler (see
+    /// [`super::SignalDelivery`]), or (`None`) the signal was ignored. For embedders that deliver
+    /// signals themselves, e.g. replaying ones delivered while recording (see
+    /// [`super::GuestBuilder::catch_host_signals`]). Only between instructions, not in a syscall.
+    pub fn deliver_signal(
+        &mut self,
+        signal: i32,
+        info: &[u8; SIGINFO_SIZE],
+    ) -> Result<Option<SignalDelivery>> {
+        self.thread.inject_signal(self.vm, signal, *info)
     }
 
     /// Allocates `size` bytes of guest memory on the guest's behalf, as appbox does for e.g.

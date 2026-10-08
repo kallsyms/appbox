@@ -154,12 +154,21 @@ actions are kept in the trap handler instead, and the kernel's part is left to t
 - **Catching.** For a guest handler, the host's handler is appbox's: it notes the signal (and its
   siginfo) as pending for that guest thread, and wakes a pump thread that kicks the vCPUs out of
   the guest. Faults' signals (`SIGSEGV` and so on) stay the host's default, since appbox's own
-  faults must still crash it.
-- **Delivering.** Before a guest thread runs on, a pending signal gets a frame like xnu's sendsig
-  makes (siginfo, ucontext, mcontext; on the alternate stack with `SA_ONSTACK`), and the thread
-  runs libsystem's trampoline from its sigaction, which calls the handler and then `sigreturn`,
-  which appbox emulates. `SA_RESTART` makes an interrupted syscall again (for those xnu restarts);
-  `SA_NODEFER`, `SA_RESETHAND` and the handler's mask are as the kernel does them.
+  faults must still crash it: a guest's fault is delivered to its handler by appbox instead (as
+  xnu's arm sendsig fills it in: `SIGSEGV` is always `SEGV_ACCERR`), unless a hook takes it.
+- **Delivering.** Before a guest thread runs on, a pending signal it doesn't block gets a frame
+  like xnu's sendsig makes (siginfo, ucontext, mcontext; on the alternate stack with
+  `SA_ONSTACK`), and the thread runs libsystem's trampoline from its sigaction, which calls the
+  handler and then `sigreturn`, which appbox emulates. `SA_RESTART` makes an interrupted syscall
+  again (for those xnu restarts).
+- **Per-thread state, as xnu's uthread keeps it.** Each guest thread's mask, the mask it's in
+  `sigsuspend` with (which the handler's mask builds on, the old one coming back after), its
+  alternate stack (`sigaltstack` is emulated, with xnu's checks), and its sigreturn token secret.
+  The token is `uctx ^ secret`, the secret drawn anew whenever no sigreturn is outstanding, and
+  checked unless the process's first sigaction lacked `SA_VALIDATE_SIGRETURN_FROM_SIGTRAMP`. The
+  secrets come from a seeded generator (`GuestBuilder::signal_seed`), so a replay gets the same.
+  `sigaction` reports back what xnu does (not `SA_RESETHAND`), and ignoring a signal discards it
+  if pending.
 - **When every guest thread blocks it.** xnu then posts a process-directed signal to the task's
   first thread, appbox's main host thread, where it would stay forever. So the pump thread doesn't
   block them: it catches such signals for the process, and appbox delivers each to the first guest
@@ -167,7 +176,12 @@ actions are kept in the trap handler instead, and the kernel's part is left to t
   with `pthread_kill`). `sigpending` is emulated to include them.
 
 Embedders shouldn't start host threads before building the guest (or should block signals in
-them), or those threads could catch the guest's signals.
+them), or those threads could catch the guest's signals. An embedder can turn catching off
+(`GuestBuilder::catch_host_signals`) and deliver signals itself (`ThreadCx::deliver_signal`), e.g.
+to replay a recording; `Hooks::signal` reports each delivery, with what it interrupted.
+
+Guest memory is mapped RWX in the VM, and the guest's `mprotect` doesn't change that, so guests
+never take permission faults: a `SIGSEGV` handler runs for unmapped memory, not guard pages.
 
 ### Guest threads time-share one vCPU
 

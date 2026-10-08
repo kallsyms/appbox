@@ -118,6 +118,9 @@ pub struct SyscallResult {
     /// In parallel: the thread can't run until woken, which its host thread waits for (see
     /// [`crate::runner::GuestThread::handle_syscall`]).
     pub(crate) waiting: bool,
+    /// The thread isn't where the syscall returns to: its registers were put elsewhere (e.g.
+    /// sigreturn, or the syscall is to be made again).
+    pub(crate) moved: bool,
 }
 
 impl SyscallResult {
@@ -130,6 +133,17 @@ impl SyscallResult {
             write_back: true,
             thread_switch: None,
             waiting: false,
+            moved: false,
+        }
+    }
+
+    /// The thread's registers were put elsewhere than the syscall's return (see
+    /// [`Self::moved`]); `ret0`, `ret1` and `cflags` are what the syscall itself returned.
+    pub(crate) fn moved(ret0: u64, ret1: u64, cflags: u64) -> Self {
+        Self {
+            write_back: false,
+            moved: true,
+            ..Self::cont(ret0, ret1, cflags)
         }
     }
 
@@ -157,6 +171,7 @@ impl SyscallResult {
             write_back: false,
             thread_switch: None,
             waiting: false,
+            moved: false,
         }
     }
 
@@ -169,6 +184,7 @@ impl SyscallResult {
             write_back: false,
             thread_switch: Some(switch),
             waiting: false,
+            moved: false,
         }
     }
 }
@@ -294,8 +310,13 @@ pub struct DefaultTrapHandler {
     /// In parallel, once running (see [`crate::runner`]): what starting threads' host threads
     /// takes.
     pub(crate) runtime: Option<crate::runner::Runtime>,
-    /// Threads that called sigsuspend, until their next syscall (see crate::signals).
-    suspended: std::collections::BTreeSet<ThreadId>,
+    /// Whether sigreturn checks its token (see crate::signals).
+    pub(crate) sigreturn_validation: crate::signals::SigreturnValidation,
+    /// Where sigreturn tokens' secrets come from.
+    pub(crate) token_secrets: crate::signals::TokenSecrets,
+    /// Whether the host catches the signals the guest has handlers for, to deliver them (see
+    /// crate::signals). If not, only an embedder delivers them (e.g. replaying a recording).
+    pub(crate) catch_host_signals: bool,
 }
 
 /// Changes appbox made to guest memory itself while handling syscalls, which record/replay needs
@@ -408,7 +429,9 @@ impl DefaultTrapHandler {
             next_checkpoint: 0,
             pick_thread: None,
             runtime: None,
-            suspended: Default::default(),
+            sigreturn_validation: Default::default(),
+            token_secrets: crate::signals::TokenSecrets::random(),
+            catch_host_signals: true,
         })
     }
 
@@ -507,6 +530,15 @@ impl DefaultTrapHandler {
             }
         }
         self.update_restarting_signals();
+        // Like xnu's execsigs: the next sigaction decides on sigreturn tokens again, and the
+        // thread's back on its stack, with none alternate.
+        self.sigreturn_validation = Default::default();
+        let id = self.threads.current();
+        if let Some(state) = self.threads.thread_signals_mut(id) {
+            state.altstack = Default::default();
+            state.suspended = None;
+            state.pending_sigreturns = 0;
+        }
     }
 
     /// Leaves only what the child of a fork has: the forking thread (the current one), and none
@@ -884,68 +916,65 @@ impl DefaultTrapHandler {
         osa: u64,
     ) -> std::result::Result<(), i32> {
         let sig = sig as usize;
-        if sig == 0 || sig >= NSIG {
+        // As xnu's: not even reading SIGKILL's or SIGSTOP's.
+        if sig == 0
+            || sig >= NSIG
+            || sig == nix::libc::SIGKILL as usize
+            || sig == nix::libc::SIGSTOP as usize
+        {
             return Err(nix::libc::EINVAL);
         }
-        let old = self.signals[sig];
-        if nsa != 0 {
+        let new = if nsa != 0 {
             let mut raw = [0u8; 24];
             read_guest(vma, nsa, &mut raw).ok_or(nix::libc::EFAULT)?;
-            let new = GuestSigaction {
+            let raw_flags = i32::from_le_bytes(raw[20..24].try_into().unwrap());
+            Some(GuestSigaction {
                 handler: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
                 tramp: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
                 mask: u32::from_le_bytes(raw[16..20].try_into().unwrap()),
-                flags: 0,
-                validate_sigreturn: false,
-            };
-            let raw_flags = i32::from_le_bytes(raw[20..24].try_into().unwrap());
-            let new = GuestSigaction {
                 flags: raw_flags & SA_USERSPACE_MASK,
                 validate_sigreturn: raw_flags & SA_VALIDATE_SIGRETURN_FROM_SIGTRAMP != 0,
-                ..new
-            };
-            let uncatchable =
-                sig == nix::libc::SIGKILL as usize || sig == nix::libc::SIGSTOP as usize;
-            if uncatchable && new.handler != SIG_DFL {
-                return Err(nix::libc::EINVAL);
-            }
-
-            let handled = new.handler != SIG_DFL && new.handler != SIG_IGN;
-            let applied = if handled && crate::signals::caught_by_host(sig as i32) {
-                // Delivered to the guest's handler, see crate::signals.
-                crate::signals::catch(sig as i32, new.flags)
-            } else {
-                // A fault's signal (or SIG_DFL) stays the host's default, since appbox's own
-                // faults must still kill it.
-                let host_handler = if new.handler == SIG_IGN {
-                    SIG_IGN
-                } else {
-                    SIG_DFL
-                };
-                let host_action = nix::libc::sigaction {
-                    sa_sigaction: host_handler as usize,
-                    sa_mask: new.mask,
-                    sa_flags: new.flags & !nix::libc::SA_SIGINFO,
-                };
-                match unsafe { nix::libc::sigaction(sig as i32, &host_action, std::ptr::null_mut()) } {
-                    0 => Ok(()),
-                    _ => Err(io::Error::last_os_error()),
-                }
-            };
-            if let Err(err) = applied {
-                return Err(err.raw_os_error().unwrap_or(nix::libc::EINVAL));
-            }
-            self.signals[sig] = new;
-            self.update_restarting_signals();
-        }
+            })
+        } else {
+            None
+        };
         if osa != 0 {
-            // struct sigaction: handler, mask, flags.
-            let mut raw = [0u8; 16];
-            raw[0..8].copy_from_slice(&old.handler.to_le_bytes());
-            raw[8..12].copy_from_slice(&old.mask.to_le_bytes());
-            raw[12..16].copy_from_slice(&old.flags.to_le_bytes());
-            vma.write(osa, &raw).map_err(|_| nix::libc::EFAULT)?;
+            self.report_sigaction(vma, sig, osa)?;
         }
+        let Some(new) = new else {
+            return Ok(());
+        };
+
+        let handled = new.handler != SIG_DFL && new.handler != SIG_IGN;
+        let applied = if handled
+            && self.catch_host_signals
+            && crate::signals::caught_by_host(sig as i32)
+        {
+            // Delivered to the guest's handler, see crate::signals.
+            crate::signals::catch(sig as i32, new.flags)
+        } else {
+            // A fault's signal (or SIG_DFL) stays the host's default, since appbox's own faults
+            // must still kill it.
+            let host_handler = if new.handler == SIG_IGN {
+                SIG_IGN
+            } else {
+                SIG_DFL
+            };
+            let host_action = nix::libc::sigaction {
+                sa_sigaction: host_handler as usize,
+                sa_mask: new.mask,
+                sa_flags: new.flags & !nix::libc::SA_SIGINFO,
+            };
+            match unsafe { nix::libc::sigaction(sig as i32, &host_action, std::ptr::null_mut()) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        };
+        if let Err(err) = applied {
+            return Err(err.raw_os_error().unwrap_or(nix::libc::EINVAL));
+        }
+        self.signals[sig] = new;
+        self.sigaction_changed(sig as i32, new.validate_sigreturn);
         Ok(())
     }
 
@@ -1030,9 +1059,11 @@ impl DefaultTrapHandler {
         let num = ctx.num;
         let mut args = ctx.args;
         // Out of any sigsuspend it was in.
-        if !self.suspended.is_empty() {
+        {
             let id = self.threads.current();
-            if self.suspended.remove(&id) {
+            let state = self.threads.thread_signals_mut(id);
+            if let Some(state) = state.filter(|state| state.suspended.is_some()) {
+                state.suspended = None;
                 crate::signals::suspending(id, None);
             }
         }
@@ -1208,11 +1239,24 @@ impl DefaultTrapHandler {
                 // know, to hand it signals held for the process (see crate::signals). Cleared on
                 // its next syscall.
                 let id = self.threads.current();
-                crate::signals::suspending(id, Some(args[0] as u32 & !crate::signals::CANT_MASK));
-                self.suspended.insert(id);
+                let mask = args[0] as u32 & !crate::signals::CANT_MASK;
+                if let Some(state) = self.threads.thread_signals_mut(id) {
+                    state.suspended = Some(mask);
+                }
+                crate::signals::suspending(id, Some(mask));
+                // One appbox already holds that this lets through ends it at once, as natively.
+                let thread = self.threads.signals(id).map_or(0, |signals| signals.bits());
+                if (thread | crate::signals::PROCESS.bits()) & !mask != 0 {
+                    ret0 = nix::libc::EINTR as u64;
+                    cflags = 1 << 29;
+                    handled = true;
+                } else {
+                    // In case one was caught for the process just before it registered.
+                    crate::signals::poke_pump();
+                }
             }
             syscalls::SYS_sigreturn => {
-                match self.emulate_sigreturn(vcpu, vma, args[0], args[1])? {
+                match self.emulate_sigreturn(vcpu, vma, args[0], args[1], args[2])? {
                     // Back where the handler interrupted it (or, for only the alternate stack
                     // flag, returning 0).
                     Ok(()) if args[1] == crate::signals::UC_SET_ALT_STACK
@@ -1220,7 +1264,17 @@ impl DefaultTrapHandler {
                     {
                         ret0 = 0
                     }
-                    Ok(()) => return Ok(SyscallResult::resumed(0, 0, 0)),
+                    Ok(()) => return Ok(SyscallResult::moved(0, 0, 0)),
+                    Err(errno) => {
+                        ret0 = errno as u64;
+                        cflags = 1 << 29;
+                    }
+                }
+                handled = true;
+            }
+            syscalls::SYS_sigaltstack => {
+                match self.emulate_sigaltstack(vma, args[0], args[1]) {
+                    Ok(()) => ret0 = 0,
                     Err(errno) => {
                         ret0 = errno as u64;
                         cflags = 1 << 29;
@@ -1548,7 +1602,7 @@ impl DefaultTrapHandler {
                         vcpu.set_reg(av::Reg::PC, ctx.elr - 4)?;
                         vcpu.set_reg(av::Reg::CPSR, vcpu.get_sys_reg(av::SysReg::SPSR_EL1)?)?;
                         let (ret0, ret1, cflags) = ret;
-                        return Ok(SyscallResult::resumed(ret0, ret1, cflags));
+                        return Ok(SyscallResult::moved(ret0, ret1, cflags));
                     }
                     if self.checkpointing() {
                         self.journal_opened(crate::fds::created_fds(vma, num, &args, ret));

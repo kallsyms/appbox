@@ -1,7 +1,10 @@
 // Signals delivered to handlers: their frames, masks, sigreturn, and interrupted syscalls.
 #include <errno.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -199,6 +202,136 @@ static void reset_hand(void) {
            now.sa_handler == SIG_DFL ? "yes" : "no");
 }
 
+static sigjmp_buf segv_jump;
+static volatile uintptr_t segv_addr;
+static volatile int segv_code;
+static void on_segv(int sig, siginfo_t *info, void *uctx) {
+    (void)sig;
+    (void)uctx;
+    segv_addr = (uintptr_t)info->si_addr;
+    segv_code = info->si_code;
+    siglongjmp(segv_jump, 1);
+}
+
+// A fault's signal goes to the guest's handler, which can jump out of it.
+static void fault_handler(void) {
+    catch_signal(SIGSEGV, on_segv, 0);
+    // A page that was there, and isn't any more.
+    volatile int *bad = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    munmap((void *)bad, 0x4000);
+    int jumped = sigsetjmp(segv_jump, 1);
+    if (!jumped) {
+        *bad = 1;
+    }
+    printf("SIGSEGV: handled %s, at the address %s, code %s\n", jumped ? "yes" : "no",
+           segv_addr == (uintptr_t)bad ? "yes" : "no", segv_code == SEGV_ACCERR ? "SEGV_ACCERR" : "other");
+    signal(SIGSEGV, SIG_DFL);
+}
+
+static volatile int usr2_blocked_in_handler = -1;
+static void on_usr1_check_usr2(int sig) {
+    (void)sig;
+    sigset_t now;
+    sigprocmask(SIG_BLOCK, NULL, &now);
+    usr2_blocked_in_handler = sigismember(&now, SIGUSR2);
+}
+
+// Interrupting sigsuspend, a handler runs with sigsuspend's mask (plus its own), and the mask
+// from before comes back after.
+static void handler_mask_in_sigsuspend(void) {
+    signal(SIGUSR1, on_usr1_check_usr2);
+    sigset_t block, old, none;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigaddset(&block, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &block, &old);
+    kill(getpid(), SIGUSR1);
+    sigemptyset(&none);
+    sigsuspend(&none);
+    sigset_t after;
+    sigprocmask(SIG_SETMASK, &old, &after);
+    printf("sigsuspend handler: SIGUSR2 blocked in handler %d, after %d\n", usr2_blocked_in_handler,
+           sigismember(&after, SIGUSR2));
+    signal(SIGUSR1, SIG_DFL);
+}
+
+static void on_usr1_plain(int sig) { (void)sig; }
+
+// sigaction reports the flags the kernel keeps, not SA_RESETHAND.
+static void sigaction_readback(void) {
+    struct sigaction sa = {0}, back;
+    sa.sa_handler = on_usr1_plain;
+    sa.sa_flags = SA_RESTART | SA_RESETHAND | SA_NODEFER;
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGUSR1, NULL, &back);
+    printf("sigaction readback: flags %#x\n", back.sa_flags);
+    signal(SIGUSR1, SIG_DFL);
+}
+
+static volatile int altstack_eperm, altstack_onstack;
+static void on_usr2_altstack_checks(int sig) {
+    (void)sig;
+    stack_t now, other = {.ss_sp = malloc(65536), .ss_size = 65536};
+    sigaltstack(NULL, &now);
+    altstack_onstack = (now.ss_flags & SS_ONSTACK) != 0;
+    altstack_eperm = sigaltstack(&other, NULL) == -1 && errno == EPERM;
+}
+
+static void altstack_rules(void) {
+    static char small[1024], stack[64 * 1024];
+    stack_t ss = {.ss_sp = small, .ss_size = sizeof(small)};
+    int enomem = sigaltstack(&ss, NULL) == -1 && errno == ENOMEM;
+    ss.ss_sp = stack;
+    ss.ss_size = sizeof(stack);
+    sigaltstack(&ss, NULL);
+    struct sigaction sa = {0};
+    sa.sa_handler = on_usr2_altstack_checks;
+    sa.sa_flags = SA_ONSTACK;
+    sigaction(SIGUSR2, &sa, NULL);
+    raise(SIGUSR2);
+    stack_t after;
+    sigaltstack(NULL, &after);
+    printf("sigaltstack: too small ENOMEM %d, on it in handler %d, change there EPERM %d, off it after %d\n",
+           enomem, (int)altstack_onstack, (int)altstack_eperm, (after.ss_flags & SS_ONSTACK) == 0);
+    ss.ss_flags = SS_DISABLE;
+    sigaltstack(&ss, NULL);
+    signal(SIGUSR2, SIG_DFL);
+}
+
+static volatile int bad_token_einval = -1;
+static void on_usr1_bad_token(int sig, siginfo_t *info, void *uctx) {
+    (void)sig;
+    (void)info;
+    // UC_FLAVOR, with a token that isn't this frame's.
+    long ret = syscall(SYS_sigreturn, uctx, 30, 0x1234);
+    bad_token_einval = ret == -1 && errno == EINVAL;
+}
+
+static void sigreturn_token(void) {
+    catch_signal(SIGUSR1, on_usr1_bad_token, 0);
+    raise(SIGUSR1);
+    printf("sigreturn with a wrong token: EINVAL %d\n", (int)bad_token_einval);
+    signal(SIGUSR1, SIG_DFL);
+}
+
+// Ignoring a signal discards it if it's pending.
+static void ignore_discards(void) {
+    caught = 0;
+    catch_signal(SIGUSR1, on_usr1, 0);
+    sigset_t block, pending;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &block, NULL);
+    kill(getpid(), SIGUSR1);
+    signal(SIGUSR1, SIG_IGN);
+    sigpending(&pending);
+    int still = sigismember(&pending, SIGUSR1);
+    catch_signal(SIGUSR1, on_usr1, 0);
+    sigprocmask(SIG_UNBLOCK, &block, NULL);
+    printf("SIG_IGN: pending after %d, caught after unblocking %d\n", still, (int)caught);
+    signal(SIGUSR1, SIG_DFL);
+}
+
 int main(void) {
     kill_self();
     sigsuspend_for_child();
@@ -208,6 +341,12 @@ int main(void) {
     thread_directed();
     blocked_until_unblocked();
     reset_hand();
+    fault_handler();
+    handler_mask_in_sigsuspend();
+    sigaction_readback();
+    altstack_rules();
+    sigreturn_token();
+    ignore_discards();
     fflush(stdout);
     return 0;
 }

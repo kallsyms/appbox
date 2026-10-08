@@ -156,6 +156,12 @@ const SIGNALS_OUTPUT: &[&str] = &[
     "pthread_kill: handled on its thread: yes",
     "blocked: caught while blocked 0, pending yes, caught once unblocked 30",
     "SA_RESETHAND: caught 30, then default: yes",
+    "SIGSEGV: handled yes, at the address yes, code SEGV_ACCERR",
+    "sigsuspend handler: SIGUSR2 blocked in handler 0, after 1",
+    "sigaction readback: flags 0x12",
+    "sigaltstack: too small ENOMEM 1, on it in handler 1, change there EPERM 1, off it after 1",
+    "sigreturn with a wrong token: EINVAL 1",
+    "SIG_IGN: pending after 0, caught after unblocking 0",
 ];
 
 #[test]
