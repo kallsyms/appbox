@@ -37,6 +37,8 @@ pub(crate) const FIXED_MAP_SIZE: u64 = 0x1_0000_0000;
 // execute permission from host-side mappings made on the guest's behalf.
 const PROT_EXEC: u64 = nix::libc::PROT_EXEC as u64;
 
+const MACH_MSG_TYPE_MOVE_SEND: u8 = 17;
+
 static FIXED_MAP_POOL: OnceLock<std::result::Result<(), i32>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
@@ -253,6 +255,10 @@ pub fn forward_syscall(num: u64, args: &[u64; 16]) -> (u64, u64, u64) {
     let cflags: u64;
 
     trace!("Forwarding syscall 0x{:x}(0x{:x?})", num, args);
+    // SAFETY: the guest is about to send the message.
+    let remap_size = (num == syscalls::TRAP_mach_msg2)
+        .then(|| unsafe { crate::mach::remap_request_size(args) })
+        .flatten();
     unsafe {
         // The results stay in x0 and x1: copying them out to other registers would let the
         // compiler pick x1 for ret0, clobbering ret1 before it's read.
@@ -281,7 +287,15 @@ pub fn forward_syscall(num: u64, args: &[u64; 16]) -> (u64, u64, u64) {
     }
 
     if num == syscalls::TRAP_mach_msg2 {
+        // Remapping memory over the guest's replaces what the VM has there.
         // SAFETY: the kernel just read (and wrote) the message.
+        if let (Some(size), Some(addr)) = (remap_size, unsafe {
+            crate::mach::remapped_address(args, ret0)
+        }) {
+            trace!("1:1 map of {:x} {:x} due to mach_vm_remap", addr, size);
+            crate::vm::map_before_next_run(addr, size);
+        }
+        // SAFETY: as above.
         for (addr, size) in unsafe { crate::mach::received_ool_memory(args, ret0) } {
             trace!("1:1 map of {:x} {:x} due to out-of-line mach_msg2 memory", addr, size);
             crate::vm::map_before_next_run(addr, size);
@@ -587,6 +601,7 @@ impl DefaultTrapHandler {
                 mach_vm_allocate(nix::libc::mach_task_self(), &mut addr, FIXED_MAP_SIZE, 0)
             };
             if kr == KERN_SUCCESS as i32 && addr == FIXED_MAP_BASE {
+                crate::vm::reserved_for_guest(FIXED_MAP_BASE, FIXED_MAP_SIZE);
                 Ok(())
             } else {
                 Err(if kr == KERN_SUCCESS as i32 {
@@ -1455,7 +1470,6 @@ impl DefaultTrapHandler {
                         let mut req = std::ptr::read_unaligned(req_ptr);
                         // In macOS 14, the above does not work for some reason (returning MACH_SEND_INVALID_REPLY), but only on replay.
                         // To get around this, perform the map ourselves and fake the reply.
-                        // TODO: this assumes object == 0.
                         req.size = Self::align_size(req.size);
                         let released_fixed_range = if req.flags & 1 != 0 {
                             Some(req.size)
@@ -1494,6 +1508,15 @@ impl DefaultTrapHandler {
                         if flags & VM_FLAGS_OVERWRITE != 0 {
                             self.journal_removing(vma, address, req.size);
                         }
+                        // A memory object (e.g. a memory entry another task sent, for shared
+                        // memory) is mapped as asked, its name being the same in the host (one
+                        // task): its maximum protection can't be widened past the entry's.
+                        let object = req.object.name;
+                        let (offset, copy, max_protection) = if object != 0 {
+                            (req.offset, req.copy, req.max_protection)
+                        } else {
+                            (0, 0, nix::libc::PROT_READ | nix::libc::PROT_WRITE)
+                        };
                         let mut mapped_address = address;
                         let kr = mach_vm_map(
                             nix::libc::mach_task_self(),
@@ -1501,13 +1524,17 @@ impl DefaultTrapHandler {
                             req.size,
                             req.mask,
                             flags,
-                            0,
-                            0,
-                            0,
+                            object,
+                            offset,
+                            copy,
                             req.cur_protection & !(PROT_EXEC as i32),
-                            nix::libc::PROT_READ | nix::libc::PROT_WRITE,
+                            max_protection,
                             req.inheritance as u32,
                         );
+                        // As the kernel would have taken a moved send right with the request.
+                        if object != 0 && req.object.disposition == MACH_MSG_TYPE_MOVE_SEND {
+                            crate::mach::mach_port_deallocate(nix::libc::mach_task_self(), object);
+                        }
                         let reply_ptr = args[0] as *mut KernelRpcMachVmMapReply;
                         let mut reply = std::ptr::read_unaligned(reply_ptr);
                         reply.head.msgh_bits = 0x1200;
@@ -1523,7 +1550,28 @@ impl DefaultTrapHandler {
                             reply.ret_code = kr as _;
                             ret0 = KERN_SUCCESS;
                         } else {
-                            vma.map_1to1(mapped_address, req.size as _, av::MemPerms::RWX)?;
+                            if object == 0 {
+                                vma.map_1to1(mapped_address, req.size as _, av::MemPerms::RWX)?;
+                            } else {
+                                let mapped = crate::mach::region_info(mapped_address)
+                                    .ok_or_else(|| anyhow::anyhow!("no host region"))
+                                    .and_then(|(_, _, info)| {
+                                        crate::vm::map_host_region(
+                                            vma,
+                                            mapped_address,
+                                            req.size as _,
+                                            &info,
+                                        )
+                                    });
+                                // Left out of the VM, as memory the guest can't touch.
+                                if let Err(e) = mapped {
+                                    debug!(
+                                        "not mapping memory object {object:#x} at \
+                                         {mapped_address:#x}+{:#x} into the VM: {e}",
+                                        { req.size }
+                                    );
+                                }
+                            }
                             self.record_mapping(mapped_address, req.size as _);
                             reply.ret_code = KERN_SUCCESS as _;
                             reply.address = mapped_address;
@@ -1667,13 +1715,22 @@ impl DefaultTrapHandler {
                                 nix::libc::PROT_READ | nix::libc::PROT_WRITE,
                             )
                         };
-                        if ret != 0 {
-                            return Err(io::Error::last_os_error()).context(format!(
-                                "failed to make private file mapping {:#x} writable",
-                                ret0
-                            ));
+                        if ret == 0 {
+                            vma.map_1to1_lazy(ret0, args[1] as _, av::MemPerms::RWX)?;
+                        } else {
+                            // E.g. code the kernel won't let become writable (EACCES), which the
+                            // guest couldn't make writable either: the VM gets a copy instead.
+                            debug!(
+                                "private file mapping {:#x}+{:#x} can't be made writable ({}), \
+                                 so it's mapped as a copy",
+                                ret0,
+                                args[1],
+                                io::Error::last_os_error()
+                            );
+                            let start = ret0 & !(PAGE_ALIGN - 1);
+                            let end = (ret0 + args[1]).next_multiple_of(PAGE_ALIGN);
+                            crate::vm::map_host_range(vma, start, end);
                         }
-                        vma.map_1to1_lazy(ret0, args[1] as _, av::MemPerms::RWX)?;
                     } else {
                         vma.map_1to1(ret0, args[1] as _, av::MemPerms::RWX)?;
                     }

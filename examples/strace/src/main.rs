@@ -220,6 +220,11 @@ pub struct Args {
     #[clap(long)]
     pub time_shared: bool,
 
+    /// Also print the guest's stack for syscalls whose trace contains this text (the first few
+    /// of them, see `BACKTRACES`).
+    #[clap(long)]
+    pub backtrace_on: Option<String>,
+
     /// Target executable
     #[clap(required = true)]
     pub executable: String,
@@ -234,12 +239,31 @@ struct Strace {
     trace: Box<dyn Write + Send>,
     /// Each thread's syscall in progress, as traced so far.
     calls: HashMap<ThreadId, String>,
+    /// See [`Args::backtrace_on`].
+    backtrace_on: Option<String>,
+    /// How many backtraces [`Args::backtrace_on`] has printed.
+    backtraces: usize,
 }
+
+/// The most backtraces [`Args::backtrace_on`] prints.
+const BACKTRACES: usize = 5;
 
 impl Strace {
     fn line(&mut self, line: std::fmt::Arguments) -> Result<()> {
         self.trace.write_fmt(line)?;
         self.trace.write_all(b"\n")?;
+        Ok(())
+    }
+
+    /// Prints the guest's stack, symbolicated.
+    fn backtrace(&mut self, t: &mut ThreadCx) -> Result<()> {
+        for (idx, addr) in t.stack(96).iter().enumerate() {
+            let symbol = t
+                .symbolicate(*addr)
+                .map(|s| format!("{}!{}+{:#x}", s.image, s.symbol, addr - s.symbol_addr))
+                .unwrap_or_default();
+            self.line(format_args!("{idx:02} {addr:#018x} {symbol}"))?;
+        }
         Ok(())
     }
 }
@@ -258,8 +282,17 @@ impl Hooks for Strace {
             .unwrap_or_else(|| format!("<unknown 0x{:x}>", call.number));
         let args = format_syscall_args(&mut t.memory(), call.number, &call.args);
         let thread = t.thread();
-        self.calls
-            .insert(thread, format!("[{thread}] {name}({})", args.join(", ")));
+        let traced = format!("[{thread}] {name}({})", args.join(", "));
+        let wanted = self
+            .backtrace_on
+            .as_ref()
+            .is_some_and(|text| traced.contains(text.as_str()));
+        if wanted && self.backtraces < BACKTRACES {
+            self.backtraces += 1;
+            self.line(format_args!("{traced}, from:"))?;
+            self.backtrace(t)?;
+        }
+        self.calls.insert(thread, traced);
         Ok(Decision::Default)
     }
 
@@ -289,13 +322,7 @@ impl Hooks for Strace {
 
     fn fault(&mut self, t: &mut ThreadCx, fault: &GuestFault) -> Result<Resume> {
         self.line(format_args!("guest fault: {fault:x?}"))?;
-        for (idx, addr) in t.stack(32).iter().enumerate() {
-            let symbol = t
-                .symbolicate(*addr)
-                .map(|s| format!("{}!{}+{:#x}", s.image, s.symbol, addr - s.symbol_addr))
-                .unwrap_or_default();
-            self.line(format_args!("{idx:02} {addr:#018x} {symbol}"))?;
-        }
+        self.backtrace(t)?;
         Ok(Resume::End(fault.crash()))
     }
 
@@ -356,6 +383,8 @@ fn main() -> Result<()> {
         .hooks(Strace {
             trace,
             calls: HashMap::new(),
+            backtrace_on: args.backtrace_on.clone(),
+            backtraces: 0,
         })
         .run()?;
     end.end_process()

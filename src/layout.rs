@@ -173,6 +173,7 @@ impl GuestMallocPlacement {
                 continue;
             }
             debug!("reserved {:#x} for the guest's malloc heap", addr);
+            crate::vm::reserved_for_guest(addr, XZONE_RESERVATION_SIZE);
 
             let mut random = [0u64; 2];
             if unsafe { getentropy(random.as_mut_ptr() as _, 16) } != 0 {

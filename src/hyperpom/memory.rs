@@ -405,6 +405,15 @@ impl PhysMemAllocator {
         Ok(mapping)
     }
 
+    /// Whether host address `addr` is in one of this allocator's allocations (e.g. page tables).
+    pub fn backs_host_addr(&self, addr: u64) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.allocs.iter().any(|(guest_addr, &size)| {
+            let (host_addr, _) = inner.hosts[guest_addr];
+            (host_addr..host_addr + size as u64).contains(&addr)
+        })
+    }
+
     /// Maps every allocation into the process's VM, which replaced the one they were mapped into
     /// (see [`crate::vm::VmManager::resume`]).
     pub fn map_into_vm(&self) -> Result<()> {
@@ -1261,9 +1270,16 @@ pub struct PageTableManager {
     write_protected: BTreeSet<u64>,
     /// Whether lazily mapped pages start out write-protected.
     write_protecting: bool,
+    /// Whether any 1:1 range was ever shadowed and refreshed (see [`Self::map_1to1_shadowed`]), to
+    /// skip looking for them otherwise.
+    shadowed: bool,
     /// Whether descriptors have been removed or replaced since the TLBs were last invalidated.
     tlb_stale: bool,
 }
+
+/// What the guest may do with shadowed 1:1 memory (see [`PageTableManager::map_1to1_shadowed`]):
+/// read it, or run it (it may be a copy of code), but not write to it, as it's a copy.
+const SHADOW_PERMS: av::MemPerms = av::MemPerms::RX;
 
 /// Granularity at which lazily mapped 1:1 ranges are faulted in.
 const LAZY_ONE_TO_ONE_CHUNK: u64 = 0x10_0000;
@@ -1282,6 +1298,21 @@ enum LazyPage {
 struct OneToOne {
     host_addr: u64,
     pages: Vec<LazyPage>,
+    /// Whether the guest may write to it (stage 2): not when the host's memory is read-only.
+    writable: bool,
+    /// A private copy of the host memory that backs the VM instead, for host memory
+    /// `hv_vm_map` won't take (see [`PageTableManager::map_1to1_shadowed`]).
+    shadow: Option<u64>,
+    /// Whether [`Self::shadow`] is brought up to date with the host memory before the guest
+    /// runs (see [`PageTableManager::refresh_shadows`]).
+    refreshed: bool,
+}
+
+impl OneToOne {
+    /// The host memory the VM's pages are.
+    fn backing(&self) -> u64 {
+        self.shadow.unwrap_or(self.host_addr)
+    }
 }
 
 /// A virtually contiguous range mapped with the same permissions and backing.
@@ -1387,8 +1418,14 @@ fn hv_map(host_addr: u64, guest_paddr: u64, size: usize, perms: av::MemPerms) ->
     }
 }
 
-fn hv_map_1to1(host_addr: u64, guest_paddr: u64, size: usize) -> Result<()> {
-    hv_map(host_addr, guest_paddr, size, av::MemPerms::RWX)
+fn hv_map_1to1(host_addr: u64, guest_paddr: u64, size: usize, writable: bool) -> Result<()> {
+    // Only what the host memory allows: hv_vm_map refuses more.
+    let perms = if writable {
+        av::MemPerms::RWX
+    } else {
+        av::MemPerms::R
+    };
+    hv_map(host_addr, guest_paddr, size, perms)
 }
 
 impl PageTableManager {
@@ -1406,6 +1443,7 @@ impl PageTableManager {
             one_to_one: BTreeMap::new(),
             write_protected: BTreeSet::new(),
             write_protecting: false,
+            shadowed: false,
             tlb_stale: false,
         })
     }
@@ -1461,18 +1499,123 @@ impl PageTableManager {
         perms: av::MemPerms,
         privileged: bool,
     ) -> Result<()> {
+        self.map_1to1_host(addr, size, perms, privileged, true)
+    }
+
+    /// [`Self::map_1to1`], for host memory the guest may only write to if `writable` (stage 2,
+    /// whatever `perms` its page tables have): read-only host memory can't be mapped writable.
+    pub fn map_1to1_host(
+        &mut self,
+        addr: u64,
+        size: usize,
+        perms: av::MemPerms,
+        privileged: bool,
+        writable: bool,
+    ) -> Result<()> {
         self.retire_1to1(addr, size as u64)?;
         let guest_paddr = self.map_1to1_tables(addr, size, perms, privileged)?;
-        hv_map_1to1(addr, guest_paddr, size)?;
+        hv_map_1to1(addr, guest_paddr, size, writable)?;
         let pages = (size as u64).div_ceil(HOST_PAGE_SIZE) as usize;
         self.one_to_one.insert(
             guest_paddr,
             OneToOne {
                 host_addr: addr,
                 pages: vec![LazyPage::Mapped; pages],
+                writable,
+                shadow: None,
+                refreshed: false,
             },
         );
         Ok(())
+    }
+
+    /// [`Self::map_1to1`] for host memory `hv_vm_map` won't take (or mustn't be handed), read-only:
+    /// e.g. one whose maximum protection doesn't allow writing (a read-only memory entry another
+    /// task handed over), which it refuses even to map read-only. The guest's page tables still
+    /// map `addr` (so syscalls get the real memory), but the VM's pages are a private copy, which
+    /// [`Self::refresh_shadows`] brings up to date if `refreshed` (for memory that changes
+    /// underneath, e.g. shared with another task).
+    pub fn map_1to1_shadowed(
+        &mut self,
+        addr: u64,
+        size: usize,
+        perms: av::MemPerms,
+        privileged: bool,
+        refreshed: bool,
+    ) -> Result<()> {
+        let mut shadow = 0;
+        let kr = unsafe {
+            crate::mach::mach_vm_allocate(
+                nix::libc::mach_task_self(),
+                &mut shadow,
+                size as u64,
+                1, // VM_FLAGS_ANYWHERE
+            )
+        };
+        if kr != crate::mach::KERN_SUCCESS {
+            return Err(MemoryError::OutOfMemory)?;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, shadow as *mut u8, size) };
+        let mapped = (|| -> Result<u64> {
+            self.retire_1to1(addr, size as u64)?;
+            let guest_paddr = self.map_1to1_tables(addr, size, perms, privileged)?;
+            hv_map(shadow, guest_paddr, size, SHADOW_PERMS)?;
+            Ok(guest_paddr)
+        })();
+        let guest_paddr = match mapped {
+            Ok(guest_paddr) => guest_paddr,
+            Err(e) => {
+                let task = unsafe { nix::libc::mach_task_self() };
+                unsafe { crate::mach::mach_vm_deallocate(task, shadow, size as u64) };
+                return Err(e);
+            }
+        };
+        self.one_to_one.insert(
+            guest_paddr,
+            OneToOne {
+                host_addr: addr,
+                pages: vec![LazyPage::Mapped; size.div_ceil(HOST_PAGE_SIZE as usize)],
+                writable: false,
+                shadow: Some(shadow),
+                refreshed,
+            },
+        );
+        self.shadowed |= refreshed;
+        Ok(())
+    }
+
+    /// Copies the host memory of every shadowed 1:1 range (see [`Self::map_1to1_shadowed`]) into
+    /// its shadow, so the guest sees what's changed there since.
+    pub fn refresh_shadows(&mut self) {
+        if !self.shadowed {
+            return;
+        }
+        for range in self.one_to_one.values() {
+            let Some(shadow) = range.shadow.filter(|_| range.refreshed) else {
+                continue;
+            };
+            for (page, state) in range.pages.iter().enumerate() {
+                if *state != LazyPage::Mapped {
+                    continue;
+                }
+                let offset = page as u64 * HOST_PAGE_SIZE;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (range.host_addr + offset) as *const u8,
+                        (shadow + offset) as *mut u8,
+                        HOST_PAGE_SIZE as usize,
+                    )
+                };
+            }
+        }
+    }
+
+    /// The host ranges of the 1:1 mappings, as `(host address, size)`.
+    fn one_to_one_host_ranges(&self) -> Vec<(u64, u64)> {
+        self.one_to_one
+            .values()
+            .map(|range| (range.host_addr, range.pages.len() as u64 * HOST_PAGE_SIZE))
+            .collect()
     }
 
     /// Like [`Self::map_1to1`], but the backing host memory is only mapped into the VM (in
@@ -1495,6 +1638,9 @@ impl PageTableManager {
             OneToOne {
                 host_addr: addr,
                 pages: vec![LazyPage::Pending; size / HOST_PAGE_SIZE as usize],
+                writable: true,
+                shadow: None,
+                refreshed: false,
             },
         );
         Ok(())
@@ -1563,6 +1709,11 @@ impl PageTableManager {
                 continue;
             }
             let mut size = range.pages.len() as u64 * HOST_PAGE_SIZE;
+            if let Some(shadow) = range.shadow {
+                unsafe {
+                    crate::mach::mach_vm_deallocate(nix::libc::mach_task_self(), shadow, size)
+                };
+            }
             self.one_to_one.remove(&start);
             if let Some((&before, &before_size)) = self.free_one_to_one.range(..start).next_back() {
                 if before + before_size == start {
@@ -1596,11 +1747,13 @@ impl PageTableManager {
                     page += 1;
                 }
                 let run_offset = run_start as u64 * HOST_PAGE_SIZE;
-                hv_map_1to1(
-                    range.host_addr + run_offset,
-                    paddr + run_offset,
-                    (page - run_start) * HOST_PAGE_SIZE as usize,
-                )?;
+                let backing = range.backing() + run_offset;
+                let size = (page - run_start) * HOST_PAGE_SIZE as usize;
+                if range.shadow.is_some() {
+                    hv_map(backing, paddr + run_offset, size, SHADOW_PERMS)?;
+                } else {
+                    hv_map_1to1(backing, paddr + run_offset, size, range.writable)?;
+                }
             }
         }
         for &paddr in &self.write_protected {
@@ -1642,7 +1795,7 @@ impl PageTableManager {
             }
             let run_offset = run_start as u64 * HOST_PAGE_SIZE;
             let run_size = (page - run_start) * HOST_PAGE_SIZE as usize;
-            hv_map_1to1(range.host_addr + run_offset, range_paddr + run_offset, run_size)?;
+            hv_map_1to1(range.host_addr + run_offset, range_paddr + run_offset, run_size, true)?;
             mapped_runs.push((range_paddr + run_offset, run_size));
         }
         if self.write_protecting {
@@ -1664,8 +1817,10 @@ impl PageTableManager {
         for (&range_paddr, range) in &self.one_to_one {
             let mut page = 0;
             while page < range.pages.len() {
+                // Read-only memory needs no protecting from writes.
                 let needs_protecting = |p: usize| {
-                    range.pages[p] == LazyPage::Mapped
+                    range.writable
+                        && range.pages[p] == LazyPage::Mapped
                         && !self
                             .write_protected
                             .contains(&(range_paddr + p as u64 * HOST_PAGE_SIZE))
@@ -2506,6 +2661,12 @@ impl VirtMemAllocator {
 
     /// Removes a 1:1 range from the VM; see [`PageTableManager::unmap_1to1`].
     #[inline]
+    /// Whether host address `addr` is memory the VM itself is made of (its page tables and
+    /// privileged pages), which the guest must never have mapped 1:1.
+    pub fn backs_vm(&self, addr: u64) -> bool {
+        self.lower_table.slab.pma.backs_host_addr(addr)
+    }
+
     pub fn unmap_1to1(&mut self, addr: u64, size: usize) -> Result<()> {
         match addr >> 0x30 {
             0x0000 => self.lower_table.unmap_1to1(addr, size),
@@ -2662,6 +2823,52 @@ impl VirtMemAllocator {
     /// Maps a non-privileged virtual address range of size `size`, starting at address `addr` and
     /// with permissions `perms`.
     #[inline]
+    /// [`PageTableManager::map_1to1_shadowed`], at `addr`.
+    pub fn map_1to1_shadowed(&mut self, addr: u64, size: usize, refreshed: bool) -> Result<()> {
+        match addr >> 0x30 {
+            0x0000 => self
+                .lower_table
+                .map_1to1_shadowed(addr, size, av::MemPerms::RWX, false, refreshed),
+            0xffff => self
+                .upper_table
+                .map_1to1_shadowed(addr, size, av::MemPerms::RWX, false, refreshed),
+            _ => Err(MemoryError::InvalidAddress(addr))?,
+        }
+    }
+
+    /// See [`PageTableManager::refresh_shadows`].
+    pub fn refresh_shadows(&mut self) {
+        self.lower_table.refresh_shadows();
+        self.upper_table.refresh_shadows();
+    }
+
+    /// Forgets the 1:1 mappings of host memory a fork's child didn't inherit (e.g.
+    /// `VM_INHERIT_NONE` memory the kernel mapped for the guest without appbox seeing).
+    pub fn forget_uninherited_1to1(&mut self) -> Result<()> {
+        let mut ranges = self.lower_table.one_to_one_host_ranges();
+        ranges.extend(self.upper_table.one_to_one_host_ranges());
+        for (addr, size) in ranges {
+            for (start, len) in crate::mach::unmapped_ranges(addr, size) {
+                log::debug!("forked child didn't inherit 1:1 host memory {start:#x}+{len:#x}");
+                self.forget_1to1(start, len as usize)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`PageTableManager::map_1to1_host`], at `addr`.
+    pub fn map_1to1_host(&mut self, addr: u64, size: usize, writable: bool) -> Result<()> {
+        match addr >> 0x30 {
+            0x0000 => self
+                .lower_table
+                .map_1to1_host(addr, size, av::MemPerms::RWX, false, writable),
+            0xffff => self
+                .upper_table
+                .map_1to1_host(addr, size, av::MemPerms::RWX, false, writable),
+            _ => Err(MemoryError::InvalidAddress(addr))?,
+        }
+    }
+
     pub fn map_1to1(&mut self, addr: u64, size: usize, perms: av::MemPerms) -> Result<()> {
         // Determines which page table should be used based on the region the address is from.
         match addr >> 0x30 {

@@ -83,6 +83,100 @@ const CNTV_CTL_ENABLE: u64 = 1;
 static UNMAPPED_HOST_MEMORY: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static HAS_UNMAPPED_HOST_MEMORY: AtomicBool = AtomicBool::new(false);
 
+/// Host ranges appbox reserves for the guest to map into later (e.g. the fixed mapping pool),
+/// which [`VmManager::map_host_memory_on_fault`] leaves alone: what the guest has mapped there is
+/// in the VM already, and the rest is a fault, as it'd natively be.
+static RESERVED_FOR_GUEST: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Notes that appbox has reserved host memory `addr..addr + size` for the guest to map into.
+pub(crate) fn reserved_for_guest(addr: u64, size: u64) {
+    lock(&RESERVED_FOR_GUEST).push((addr, size));
+}
+
+/// The most of a host region [`VmManager::map_host_memory_on_fault`] maps at once, around the
+/// fault.
+const HOST_MEMORY_FAULT_WINDOW: u64 = 0x200_0000;
+
+/// VM tags of host memory that's appbox's own, never the guest's: the guest's malloc and stack
+/// memory came from syscalls appbox handled, so it's mapped already.
+const APPBOX_OWN_VM_TAGS: std::ops::RangeInclusive<u32> = 1..=13; // VM_MEMORY_MALLOC*
+const VM_MEMORY_STACK: u32 = 30;
+
+const VM_PROT_EXECUTE: i32 = 0x4;
+// vm_region_submap_info_64's share_mode.
+const SM_SHARED: u8 = 4;
+const SM_TRUESHARED: u8 = 5;
+const SM_SHARED_ALIASED: u8 = 7;
+
+const ESR_EC_INSTRUCTION_ABORT_LOWER_EL: u64 = 0b100000;
+const ESR_EC_DATA_ABORT_LOWER_EL: u64 = 0b100100;
+const ESR_FSC_MASK: u64 = 0x3f;
+/// A translation fault, at any level.
+const ESR_FSC_TRANSLATION: u64 = 0b000100;
+
+/// Maps host memory `addr..addr + size`, within one host region described by `info`, into the
+/// VM 1:1, however `hv_vm_map` will take it:
+/// - Never pages SPTM may have typed executable: `hv_vm_map` panics the kernel on those (see
+///   `PageTableManager::map_1to1`). Those of a shared mapping of a file may be (mapped executable
+///   elsewhere), so the VM gets a copy of them instead (`map_1to1_shadowed`), refreshed before the
+///   guest runs. So does executable memory (e.g. code remapped from a library), refreshed only if
+///   it's shared.
+/// - Other shared memory is mapped as is, or, if its maximum protection doesn't allow writing
+///   (which `hv_vm_map` refuses, even read-only), as a refreshed copy too.
+/// - Private memory gets private copies as the guest touches it (`map_1to1_lazy`), which needs it
+///   writable. Read-only, it's copied once: a private mapping doesn't change underneath.
+pub(crate) fn map_host_region(
+    vma: &mut VirtMemAllocator,
+    addr: u64,
+    size: usize,
+    info: &crate::mach::RegionInfo,
+) -> Result<()> {
+    let protection = info.protection;
+    let writable = protection & crate::mach::VM_PROT_WRITE != 0;
+    let shared = matches!(info.share_mode, SM_SHARED | SM_TRUESHARED | SM_SHARED_ALIASED);
+    let mapped = if protection == 0 {
+        anyhow::bail!("it's inaccessible")
+    } else if protection & VM_PROT_EXECUTE != 0 {
+        // E.g. code remapped from a library (objc's trampolines), typed executable.
+        vma.map_1to1_shadowed(addr, size, shared)
+    } else if shared {
+        if info.external_pager != 0 || info.max_protection & crate::mach::VM_PROT_WRITE == 0 {
+            vma.map_1to1_shadowed(addr, size, true)
+        } else {
+            vma.map_1to1_host(addr, size, writable)
+        }
+    } else if writable {
+        vma.map_1to1_lazy(addr, size, av::MemPerms::RWX)
+    } else {
+        vma.map_1to1_shadowed(addr, size, false)
+    };
+    if let Err(e) = mapped {
+        let _ = vma.unmap_1to1(addr, size);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Maps the host memory in `start..end` (page aligned) into the VM 1:1, each host region in it as
+/// [`map_host_region`] can, replacing what the VM had there. What it can't map is left out, for
+/// the guest to fault on.
+pub(crate) fn map_host_range(vma: &mut VirtMemAllocator, start: u64, end: u64) {
+    let mut at = start;
+    while at < end {
+        let Some((region_start, region_size, info)) = crate::mach::region_info(at) else {
+            break;
+        };
+        let from = region_start.max(at);
+        let to = (region_start + region_size).min(end);
+        if from < to {
+            if let Err(e) = map_host_region(vma, from, (to - from) as usize, &info) {
+                log::debug!("not mapping host memory {from:#x}+{:#x}: {e}", to - from);
+            }
+        }
+        at = region_start + region_size;
+    }
+}
+
 /// Holds [`map_before_next_run`]'s lock, e.g. so no other host thread holds it as the process
 /// forks.
 pub(crate) fn lock_unmapped_host_memory() -> MutexGuard<'static, Vec<(u64, u64)>> {
@@ -698,6 +792,7 @@ impl VmManager {
             if self.vma().take_caches_stale() {
                 Caches::invalidate(&mut self.vcpu)?;
             }
+            self.vma().refresh_shadows();
             // A step can't run a whole exclusive sequence, so steps through one may fail.
             if !self.stepping {
                 self.rewind_exclusive_sequence()?;
@@ -731,6 +826,7 @@ impl VmManager {
                         continue;
                     }
                     ExceptionClass::HvcA64 if self.emulate_counter_read()? => continue,
+                    ExceptionClass::HvcA64 if self.map_host_memory_on_fault()? => continue,
                     ExceptionClass::HvcA64
                         if self.vcpu.get_sys_reg(av::SysReg::ESR_EL1)? == crate::trap::SVC_ESR =>
                     {
@@ -789,10 +885,7 @@ impl VmManager {
         for (addr, size) in unmapped {
             let start = addr & !(HOST_PAGE_SIZE - 1);
             let end = (addr + size).next_multiple_of(HOST_PAGE_SIZE);
-            // Lazily, which copies each page first: the kernel may have shared them
-            // copy-on-write with another mapping, which hv_vm_map can refuse (see
-            // `VirtMemAllocator::fault_in_lazy_1to1`).
-            vma.map_1to1_lazy(start, (end - start) as usize, av::MemPerms::RWX)?;
+            map_host_range(&mut vma, start, end);
         }
         Ok(())
     }
@@ -823,6 +916,70 @@ impl VmManager {
         // Back to EL0, past the mrs.
         let elr = self.vcpu.get_sys_reg(av::SysReg::ELR_EL1)?;
         self.vcpu.set_reg(av::Reg::PC, elr + 4)?;
+        self.vcpu
+            .set_reg(av::Reg::CPSR, self.vcpu.get_sys_reg(av::SysReg::SPSR_EL1)?)?;
+        Ok(true)
+    }
+
+    /// Maps host memory the guest faulted on into the VM, if the host has it, and has the guest
+    /// retry. Memory the kernel maps for the guest without appbox seeing (e.g. shared memory
+    /// another process hands it in a Mach message, IOKit and graphics buffers) is only found
+    /// this way, rather than by decoding every call that might map some.
+    fn map_host_memory_on_fault(&mut self) -> Result<bool> {
+        let esr = self.vcpu.get_sys_reg(av::SysReg::ESR_EL1)?;
+        if !matches!(
+            esr >> 26,
+            ESR_EC_DATA_ABORT_LOWER_EL | ESR_EC_INSTRUCTION_ABORT_LOWER_EL
+        ) || esr & ESR_FSC_MASK & !0b11 != ESR_FSC_TRANSLATION
+        {
+            return Ok(false);
+        }
+        let far = self.vcpu.get_sys_reg(av::SysReg::FAR_EL1)?;
+        let Some((start, size, info)) = crate::mach::region_info(far) else {
+            return Ok(false);
+        };
+        if start > far
+            || info.protection == 0
+            || APPBOX_OWN_VM_TAGS.contains(&info.user_tag)
+            || info.user_tag == VM_MEMORY_STACK
+            || lock(&RESERVED_FOR_GUEST)
+                .iter()
+                .any(|&(addr, size)| (addr..addr + size).contains(&far))
+            || self.vma().backs_vm(far)
+        {
+            return Ok(false);
+        }
+        // Around the fault, within the region, leaving out any of it that's mapped already.
+        let window_start = (far & !(HOST_MEMORY_FAULT_WINDOW - 1)).max(start);
+        let window_end = ((far | (HOST_MEMORY_FAULT_WINDOW - 1)) + 1).min(start + size);
+        let (map_start, map_end) = if self
+            .vma()
+            .one_to_one_host_pages(window_start, (window_end - window_start) as usize)
+            .is_empty()
+        {
+            (window_start, window_end)
+        } else {
+            let page = far & !(HOST_PAGE_SIZE - 1);
+            (page, page + HOST_PAGE_SIZE)
+        };
+        let len = (map_end - map_start) as usize;
+        if let Err(e) = map_host_region(&mut self.vma(), map_start, len, &info) {
+            log::debug!(
+                "not mapping host memory {map_start:#x}+{len:#x} the guest faulted on at \
+                 {far:#x}: {e}"
+            );
+            return Ok(false);
+        }
+        log::debug!(
+            "mapped host memory {map_start:#x}+{len:#x} (tag {}, protection {}, share mode {}) \
+             the guest faulted on at {far:#x}",
+            { info.user_tag },
+            { info.protection },
+            { info.share_mode }
+        );
+        // Back to EL0, to retry.
+        self.vcpu
+            .set_reg(av::Reg::PC, self.vcpu.get_sys_reg(av::SysReg::ELR_EL1)?)?;
         self.vcpu
             .set_reg(av::Reg::CPSR, self.vcpu.get_sys_reg(av::SysReg::SPSR_EL1)?)?;
         Ok(true)

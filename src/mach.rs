@@ -82,6 +82,7 @@ unsafe extern "C" {
 }
 
 // See osfmk/mach/message.h in xnu.
+const MACH64_SEND_MSG: u64 = 0x1;
 const MACH64_RCV_MSG: u64 = 0x2;
 const MACH64_MSG_VECTOR: u64 = 0x1_0000_0000;
 const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
@@ -193,6 +194,60 @@ unsafe extern "C" {
         info: *mut RegionInfo,
         count: *mut u32,
     ) -> i32;
+}
+
+/// `mach_vm_remap` and `mach_vm_remap_new` (mach_vm.defs): MIG request ids, and their replies'.
+const MACH_VM_REMAP: u32 = 4813;
+const MACH_VM_REMAP_NEW: u32 = 4821;
+const MIG_REPLY_ID_OFFSET: u32 = 100;
+/// Where a remap request's `size` is: after the header, descriptor count, `src_task`'s port
+/// descriptor, NDR record and `target_address` (MIG packs to 4 bytes).
+const REMAP_REQUEST_SIZE_OFFSET: u64 = 24 + 4 + 12 + 8 + 8;
+/// Where a remap reply's return code and `target_address` are: after the header and NDR record.
+const REMAP_REPLY_RET_CODE_OFFSET: u64 = 24 + 8;
+const REMAP_REPLY_ADDRESS_OFFSET: u64 = REMAP_REPLY_RET_CODE_OFFSET + 4;
+
+/// If `args` are those of a `mach_msg2_trap` about to send a (non-vector) `mach_vm_remap` or
+/// `mach_vm_remap_new` request to this task, its size.
+///
+/// # Safety
+///
+/// `args` must be those of a `mach_msg2_trap` about to be made, so its message is readable.
+pub(crate) unsafe fn remap_request_size(args: &[u64; 16]) -> Option<u64> {
+    let options = args[1];
+    if options & MACH64_SEND_MSG == 0 || options & MACH64_MSG_VECTOR != 0 {
+        return None;
+    }
+    // The header is in the registers: the remote port in x3, the id in x4's top half.
+    let remote_port = args[3] as u32;
+    let id = (args[4] >> 32) as u32;
+    let remapping = matches!(id, MACH_VM_REMAP | MACH_VM_REMAP_NEW);
+    if remote_port != nix::libc::mach_task_self() || !remapping {
+        return None;
+    }
+    Some(std::ptr::read_unaligned((args[0] + REMAP_REQUEST_SIZE_OFFSET) as *const u64))
+}
+
+/// If `args` are those of a `mach_msg2_trap` (that sent a [`remap_request_size`] request)
+/// returning `ret` with its successful reply, where it remapped memory to.
+///
+/// # Safety
+///
+/// As [`received_ool_memory`].
+pub(crate) unsafe fn remapped_address(args: &[u64; 16], ret: u64) -> Option<u64> {
+    let options = args[1];
+    if ret != KERN_SUCCESS as u64 || options & MACH64_RCV_MSG == 0 {
+        return None;
+    }
+    let msg = args[0];
+    let id = std::ptr::read_unaligned((msg + 20) as *const u32);
+    let ret_code = std::ptr::read_unaligned((msg + REMAP_REPLY_RET_CODE_OFFSET) as *const i32);
+    let replied = matches!(
+        id.checked_sub(MIG_REPLY_ID_OFFSET),
+        Some(MACH_VM_REMAP | MACH_VM_REMAP_NEW)
+    );
+    (replied && ret_code == KERN_SUCCESS)
+        .then(|| std::ptr::read_unaligned((msg + REMAP_REPLY_ADDRESS_OFFSET) as *const u64))
 }
 
 /// The host region at or after `addr`: its start, size and what it is, for diagnostics.

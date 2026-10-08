@@ -77,6 +77,8 @@ pub(crate) fn resume_child(
     // so mapping it into the child's VM would fail (hv_vm_map: HV_ERROR): drop it from the
     // guest's memory too, as the kernel did.
     handler.forget_uninherited_memory(suspended.vma())?;
+    // And what the kernel mapped for it that appbox only found when it faulted on it.
+    suspended.vma().forget_uninherited_1to1()?;
     let returned = Returned {
         x0: std::process::id() as u64,
         x1: 1,
