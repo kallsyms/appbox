@@ -317,8 +317,9 @@ fn start_pump() -> std::io::Result<()> {
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    for fd in fds {
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    // Out of the guest's descriptors' way (close-on-exec too).
+    for fd in &mut fds {
+        *fd = crate::fds::move_fd_high(*fd).map_err(std::io::Error::other)?;
     }
     // Writing must never block a signal handler.
     unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) };

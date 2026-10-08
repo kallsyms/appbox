@@ -27,6 +27,8 @@ use nix::sys::signal::Signal;
 pub use crate::checkpoint::Checkpoint;
 pub use crate::exec::ExecRequest;
 pub use crate::signals::{SignalCause, SignalDelivery, SIGINFO_SIZE};
+/// The size of the frame delivering a signal puts at the stack pointer the handler starts with.
+pub const SIGNAL_FRAME_SIZE: u64 = crate::signals::FRAME_SIZE;
 use crate::hyperpom::crash::ExitKind;
 pub use crate::symbols::Symbolication;
 pub use crate::threading::ThreadingModel;

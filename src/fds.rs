@@ -17,6 +17,21 @@ use crate::hyperpom::memory::VirtMemAllocator;
 use crate::syscalls;
 use crate::threads::{SyscallReturn, ThreadId};
 
+/// Descriptors from here up are out of the way of a guest's, which share the host's table: appbox's
+/// own go there, so that the guest's numbers are as they'd be natively (and as recorded).
+pub(crate) const HOST_FD_MIN: i32 = 1000;
+
+/// Moves appbox's own descriptor `fd` up out of the guest's way (see [`HOST_FD_MIN`]),
+/// close-on-exec, returning its new number.
+pub(crate) fn move_fd_high(fd: std::os::fd::RawFd) -> anyhow::Result<std::os::fd::RawFd> {
+    make_room_from(HOST_FD_MIN)?;
+    let high = unsafe { nix::libc::fcntl(fd, nix::libc::F_DUPFD_CLOEXEC, HOST_FD_MIN) };
+    let error = std::io::Error::last_os_error();
+    unsafe { nix::libc::close(fd) };
+    anyhow::ensure!(high >= 0, "moving descriptor {fd} up: {error}");
+    Ok(high)
+}
+
 /// Raises the soft descriptor limit (as far as the hard one allows) so that descriptors fit from
 /// `min` up, e.g. appbox's own, out of the way of the guest's (whose numbers must stay as they
 /// were). A launchd job's default soft limit is only 256.

@@ -243,11 +243,13 @@ fn kevent(kq: i32, change: &nix::libc::kevent) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A kqueue of appbox's own, out of the guest's descriptors' way (see crate::fds::HOST_FD_MIN).
 fn new_kqueue() -> std::io::Result<OwnedFd> {
     let fd = unsafe { nix::libc::kqueue() };
     if fd < 0 {
         return Err(last_os_error());
     }
+    let fd = crate::fds::move_fd_high(fd).map_err(std::io::Error::other)?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 

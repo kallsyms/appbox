@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::guest::{GuestEnd, GuestFault, Hooks, Resume, Stop, ThreadCx};
+use crate::guest::{ForkChild, GuestEnd, GuestFault, Hooks, Resume, Stop, ThreadCx};
 use crate::vm::{WatchKind, Watchpoint};
 use applevisor as av;
 
@@ -552,20 +552,9 @@ pub enum GdbNotification {
     Exited(u8),
 }
 
-/// Descriptors from here up are out of the way of a guest's, which share the host's table and
-/// whose numbers must stay as they were recorded.
-const HOST_FD_MIN: i32 = 1000;
-
-/// Moves `socket`'s descriptor up out of the guest's way (see [`HOST_FD_MIN`]).
+/// Moves `socket`'s descriptor up out of the guest's way (see [`crate::fds::HOST_FD_MIN`]).
 fn move_fd_high<T: std::os::fd::IntoRawFd + std::os::fd::FromRawFd>(socket: T) -> Result<T> {
-    crate::fds::make_room_from(HOST_FD_MIN)?;
-    let fd = socket.into_raw_fd();
-    let high = unsafe { nix::libc::fcntl(fd, nix::libc::F_DUPFD_CLOEXEC, HOST_FD_MIN) };
-    let error = std::io::Error::last_os_error();
-    unsafe { nix::libc::close(fd) };
-    if high < 0 {
-        return Err(error.into());
-    }
+    let high = crate::fds::move_fd_high(socket.into_raw_fd())?;
     Ok(unsafe { T::from_raw_fd(high) })
 }
 
@@ -1085,6 +1074,11 @@ fn killed() -> GuestEnd {
 }
 
 impl Hooks for GdbHooks {
+    /// The debugger is the parent's.
+    fn fork_child(&mut self, _t: &mut ThreadCx) -> Result<ForkChild> {
+        Ok(ForkChild::Drop)
+    }
+
     fn start(&mut self, t: &mut ThreadCx) -> Result<Resume> {
         if !self.wait_at_start {
             return Ok(Resume::Continue);
