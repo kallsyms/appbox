@@ -208,6 +208,12 @@ impl GuestFds {
         }
     }
 
+    /// Forgets the syscalls threads other than `id` are blocked in, e.g. in a fork's child,
+    /// where they're gone.
+    pub(crate) fn retain_thread(&mut self, id: ThreadId) {
+        self.pending.retain(|&thread, _| thread == id);
+    }
+
     /// Whether thread `id` is blocked in a descriptor syscall.
     pub(crate) fn is_pending(&self, id: ThreadId) -> bool {
         self.pending.contains_key(&id)

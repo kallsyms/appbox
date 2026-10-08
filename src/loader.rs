@@ -53,6 +53,22 @@ pub struct Loader {
 unsafe impl Send for Loader {}
 unsafe impl Sync for Loader {}
 
+/// The main thread's stack size the kernel would give: the soft RLIMIT_STACK.
+fn main_stack_size() -> usize {
+    // macOS's default.
+    const DEFAULT: usize = 8 << 20;
+    let mut limit = nix::libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { nix::libc::getrlimit(nix::libc::RLIMIT_STACK, &mut limit) } != 0
+        || limit.rlim_cur == nix::libc::RLIM_INFINITY
+    {
+        return DEFAULT;
+    }
+    limit.rlim_cur as usize
+}
+
 /// The arm64 slice of a thin or fat Mach-O: its file offset, header and load commands.
 pub(crate) fn arm64_slice(data: &[u8]) -> Result<(u64, MachHeader, Vec<MachCommand>)> {
     let ofile = OFile::parse(&mut Cursor::new(data))
@@ -374,6 +390,15 @@ impl Loader {
          *      Where arg[i] and env[i] point into the STRING AREA
          */
 
+        // As big as the kernel would make it: the guest's getrlimit is the host's.
+        let stack = self.new_mapping(
+            vm,
+            main_stack_size(),
+            &[MapOption::MapReadable, MapOption::MapWritable],
+        )?;
+        trace!("stack = {:?}", stack.data());
+        let stack_top = stack.data() as u64 + stack.len() as u64;
+
         let mut applep = vec![
             // TODO: this should be absolute path
             format!("executable_path={}", self.executable.to_str().unwrap()),
@@ -381,7 +406,14 @@ impl Loader {
             //format!("pfz=0x{:x}", 0xfff7bc000u32),
             //format!("stack_guard=0x{:x}", 0xfaf7ad82aef8002bu64),
             format!("ptr_munge=0x{:x}", 0x44a5acc71e7f7fa2u64),
-            //format!("main_stack=0x16fe00000,0x7fc000,0x16be00000,0x4000000"),
+            // The stack's top and size, then the allocation it's in. Without this, libpthread
+            // asks sysctl, which gives the host's.
+            format!(
+                "main_stack=0x{stack_top:x},0x{:x},0x{:x},0x{:x}",
+                stack.len(),
+                stack.data() as u64,
+                stack.len()
+            ),
             //format!("executable_file=0x1a01000010,0x6e441eb"),
             //format!("dyld_file=0x1a01000010,0xfffffff000993c7"),
             //format!("executable_cdhash=ebae22199a9f34b644cf95cfb9c1112a78d5f921"),
@@ -408,14 +440,6 @@ impl Loader {
         trace!("strings = {:?}", strings.data());
         let mut strings_ptr: &mut [u8] =
             unsafe { std::slice::from_raw_parts_mut(strings.data() as _, total_len) };
-
-        // TODO: use rlimit stack size
-        let stack = self.new_mapping(
-            vm,
-            0x100000,
-            &[MapOption::MapReadable, MapOption::MapWritable],
-        )?;
-        trace!("stack = {:?}", stack.data());
 
         let stack_size_in_ptrs = stack.len() / std::mem::size_of::<*const u8>();
 

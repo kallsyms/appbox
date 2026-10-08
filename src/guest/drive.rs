@@ -1,5 +1,6 @@
 //! Running one guest thread's vCPU, calling the hooks and scheduler along the way.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -8,8 +9,9 @@ use nix::sys::signal::Signal;
 
 use super::cx::{ThreadCx, LANDING_SLOT};
 use super::{
-    lock, Decision, ExecRequest, FaultKind, GuestEnd, GuestFault, Hooks, Outcome, Preempt,
-    Preemption, Registers, Resume, Returned, Scheduler, Slice, Stop, Syscall, Target,
+    lock, Decision, ExecRequest, FaultKind, ForkChild, GuestEnd, GuestFault, Hooks, Outcome,
+    Preempt, Preemption, Registers, Resume, Returned, RoundRobin, Scheduler, Slice, Stop, Syscall,
+    Target, ThreadId, DEFAULT_QUANTUM,
 };
 use crate::applevisor as av;
 use crate::hyperpom::crash::ExitKind;
@@ -29,10 +31,29 @@ const MIN_TIMER_NS: f64 = 2_000.0;
 /// concluding it was missed: covers host interrupts inflating the counts.
 const MISSED_SLACK: u64 = 500_000;
 
-/// What starting the guest (or its next image) is due to call hooks for.
+/// What starting the guest (or its next image, or carrying on after a fork) is due to call hooks
+/// for.
 pub(super) enum Pending {
     Start,
     Exec(ExecRequest),
+    /// Thread `thread`'s fork `call` is done, and returned `returned` (in the `child` or the
+    /// parent).
+    Forked {
+        thread: ThreadId,
+        call: Syscall,
+        returned: Returned,
+        child: bool,
+    },
+}
+
+impl Pending {
+    /// The thread it's for, if a particular one.
+    fn thread(&self) -> Option<ThreadId> {
+        match self {
+            Self::Start | Self::Exec(_) => None,
+            Self::Forked { thread, .. } => Some(*thread),
+        }
+    }
 }
 
 /// What a guest's threads share.
@@ -42,6 +63,8 @@ pub(super) struct Shared {
     /// How the guest ended, once a thread has ended it.
     pub(super) ending: Mutex<Option<GuestEnd>>,
     pub(super) pending: Mutex<Option<Pending>>,
+    /// The forks threads are making, which are done once every thread is off its vCPU.
+    pub(super) forking: Mutex<BTreeMap<ThreadId, Syscall>>,
 }
 
 impl Shared {
@@ -113,7 +136,15 @@ impl<'a> Driver<'a> {
 
     /// Runs the thread until it, or the guest, is done.
     pub(super) fn run(mut self) -> Result<ExitKind> {
-        let pending = lock(&self.shared.pending).take();
+        let pending = {
+            let thread = self.thread.current_thread();
+            let mut pending = lock(&self.shared.pending);
+            match pending.as_ref().map(Pending::thread) {
+                Some(None) => pending.take(),
+                Some(Some(for_thread)) if for_thread == thread => pending.take(),
+                _ => None,
+            }
+        };
         match pending {
             Some(Pending::Start) => {
                 let (resume, restored) = self.hooks(Resume::Continue, |hooks, t| hooks.start(t))?;
@@ -123,6 +154,18 @@ impl<'a> Driver<'a> {
             }
             Some(Pending::Exec(request)) => {
                 self.hooks((), |hooks, t| hooks.exec(t, &request))?;
+            }
+            Some(Pending::Forked {
+                call,
+                returned,
+                child,
+                ..
+            }) => {
+                if child {
+                    self.fork_child()?;
+                }
+                let outcome = Outcome::Returned(returned);
+                self.hooks((), |hooks, t| hooks.syscall_done(t, &call, &outcome))?;
             }
             None => {}
         }
@@ -158,6 +201,32 @@ impl<'a> Driver<'a> {
         Ok((chosen.unwrap_or(default), restored))
     }
 
+    /// In a fork's child: drops the hooks (and replaces the scheduler) that don't carry on in it.
+    fn fork_child(&mut self) -> Result<()> {
+        let mut hooks = lock(&self.shared.hooks);
+        let mut t = ThreadCx {
+            vm: &mut *self.vm,
+            thread: &*self.thread,
+            loader: self.loader,
+            restored: false,
+        };
+        let mut kept = Vec::with_capacity(hooks.len());
+        for mut hook in hooks.drain(..) {
+            if hook.fork_child(&mut t)? == ForkChild::Keep {
+                kept.push(hook);
+            }
+        }
+        *hooks = kept;
+        drop(hooks);
+        if let Some((ForkChild::Drop, _)) =
+            self.scheduler(|scheduler, t| scheduler.fork_child(t))?
+        {
+            let scheduler = self.shared.scheduler.as_ref().expect("there's a scheduler");
+            *lock(scheduler) = Box::new(RoundRobin::new(Some(DEFAULT_QUANTUM)));
+        }
+        Ok(())
+    }
+
     /// Calls the scheduler (if the threads have one) with `call`.
     fn scheduler<R>(
         &mut self,
@@ -180,6 +249,11 @@ impl<'a> Driver<'a> {
     /// Runs the thread until something happens, and deals with it. Returns how the thread (or
     /// guest) ended, if it did.
     fn advance(&mut self) -> Result<Option<ExitKind>> {
+        if crate::signals::any_pending() {
+            if let Some(delivery) = self.thread.deliver_signal(self.vm)? {
+                self.hooks((), |hooks, t| hooks.signal(t, &delivery))?;
+            }
+        }
         let slice = match self.scheduler(|scheduler, t| scheduler.slice(t))? {
             Some((slice, _)) => slice,
             None => Slice::Unlimited,
@@ -395,7 +469,11 @@ impl<'a> Driver<'a> {
                 }
             }
             VmRunResult::Step | VmRunResult::Timer => Ok(None),
-            VmRunResult::Stopped => Ok(Some(ExitKind::ThreadExit)),
+            VmRunResult::Stopped => {
+                // To carry on later, e.g. after a fork.
+                self.thread.stopped(&self.vm.vcpu)?;
+                Ok(Some(ExitKind::ThreadExit))
+            }
             VmRunResult::Brk => {
                 let pc = self.vm.vcpu.get_reg(av::Reg::PC)?;
                 self.fault(GuestFault {
@@ -524,6 +602,11 @@ impl<'a> Driver<'a> {
         let outcome = match decision {
             Decision::Default => {
                 let result = self.thread.handle_syscall(&context, self.vm, self.loader)?;
+                if result.exit == ExitKind::Fork {
+                    // Done once every thread is off its vCPU; the hooks hear about it after.
+                    lock(&self.shared.forking).insert(self.thread.current_thread(), call);
+                    return Ok(Some(ExitKind::Fork));
+                }
                 match result.exit {
                     ExitKind::Continue => match result.thread_switch {
                         Some(switch) => Outcome::Switched(switch),
@@ -549,6 +632,7 @@ impl<'a> Driver<'a> {
                     )),
                     ExitKind::ThreadExit => Outcome::ThreadExited,
                     ExitKind::Exec(request) => Outcome::Exec(request),
+                    ExitKind::Fork => unreachable!("handled above"),
                     ExitKind::Crash(reason) => Outcome::Ended(GuestEnd::Crashed {
                         signal: Signal::SIGABRT,
                         reason,

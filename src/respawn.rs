@@ -29,6 +29,24 @@ use crate::trap::PosixSpawn;
 const RESPAWNED_ENV: &str = "APPBOX_RESPAWNED";
 const SPAWN_REQUEST_ENV: &str = "APPBOX_SPAWN_REQUEST";
 
+/// Host processes appbox starts have os_log turned off, for forks (see crate::fork).
+///
+/// Hypervisor.framework calls `os_log_create` as it creates a vCPU. In the child of a fork,
+/// libtrace's lookup in `_os_log_find` can follow a pointer into its "Activity Tracing" buffer
+/// (VM tag 78, `VM_INHERIT_NONE`), which the child doesn't have, so creating a vCPU there crashes
+/// the child with SIGBUS or SIGSEGV. Which it is, and whether it happens at all, depends on which
+/// threads created vCPUs before and after the fork, so it looks like a race or stale per-thread
+/// state. Found by experiment (with a standalone program: create a VM and vCPU, fork, create them
+/// again on another thread in the child), not understood: os_log is meant to work after fork,
+/// so this may be a bug in libtrace or Hypervisor.framework, or something appbox does. Worth
+/// revisiting rather than trusting.
+///
+/// Turning it off only works from the start of a process, which `respawn` is.
+const OS_ACTIVITY_MODE_ENV: &str = "OS_ACTIVITY_MODE";
+/// What [`OS_ACTIVITY_MODE_ENV`] was, if anything, which a respawned process puts back where its
+/// embedder (and so its guests) sees it.
+const ORIGINAL_OS_ACTIVITY_MODE_ENV: &str = "APPBOX_ORIGINAL_OS_ACTIVITY_MODE";
+
 // https://github.com/apple-oss-distributions/xnu/blob/5c2921b07a2480ab43ec66f5b9e41cb872bc554f/bsd/sys/spawn.h
 const POSIX_SPAWN_RESETIDS: i16 = 0x0001;
 const POSIX_SPAWN_SETPGROUP: i16 = 0x0002;
@@ -48,6 +66,7 @@ pub fn is_respawned() -> bool {
 /// immediately in the child.
 pub fn respawn() -> Result<()> {
     if is_respawned() {
+        restore_os_activity_mode();
         return Ok(());
     }
 
@@ -147,6 +166,43 @@ pub(crate) fn spawn_guest(
     Ok(pid)
 }
 
+unsafe extern "C" {
+    fn os_log_create(subsystem: *const nix::libc::c_char, category: *const nix::libc::c_char)
+        -> *mut nix::libc::c_void;
+}
+
+/// Puts back what the environment's `OS_ACTIVITY_MODE` was before [`spawn_pinned`] turned os_log
+/// off. Only while the process is single-threaded, at the start of `main`.
+fn restore_os_activity_mode() {
+    // libtrace reads it when first used, so it has to be before it's gone.
+    unsafe { os_log_create(c"security.northpole.appbox".as_ptr(), c"respawn".as_ptr()) };
+    put_back_os_activity_mode();
+}
+
+/// In the child of a fork, still single-threaded: turns os_log off again. libtrace starts over
+/// in a fork's child, reading `OS_ACTIVITY_MODE` again when first used, which by now is the
+/// embedder's (see [`restore_os_activity_mode`]), so without this a fork's child's own forks
+/// crash (see [`OS_ACTIVITY_MODE_ENV`]).
+pub(crate) fn turn_os_log_off_again() {
+    let original = std::env::var_os(OS_ACTIVITY_MODE_ENV);
+    match &original {
+        Some(original) => std::env::set_var(ORIGINAL_OS_ACTIVITY_MODE_ENV, original),
+        None => std::env::remove_var(ORIGINAL_OS_ACTIVITY_MODE_ENV),
+    }
+    std::env::set_var(OS_ACTIVITY_MODE_ENV, "disable");
+    restore_os_activity_mode();
+}
+
+fn put_back_os_activity_mode() {
+    match std::env::var_os(ORIGINAL_OS_ACTIVITY_MODE_ENV) {
+        Some(original) => {
+            std::env::set_var(OS_ACTIVITY_MODE_ENV, original);
+            std::env::remove_var(ORIGINAL_OS_ACTIVITY_MODE_ENV);
+        }
+        None => std::env::remove_var(OS_ACTIVITY_MODE_ENV),
+    }
+}
+
 fn spawn_flags() -> i16 {
     POSIX_SPAWN_START_SUSPENDED | _POSIX_SPAWN_DISABLE_ASLR
 }
@@ -167,11 +223,20 @@ fn spawn_pinned(
             .into_encoded_bytes(),
     )?;
     let argv = CStringArray::new(std::env::args())?;
+    let original_os_activity_mode = std::env::var(OS_ACTIVITY_MODE_ENV).ok();
     let envp = CStringArray::new(
         std::env::vars()
-            .filter(|(k, _)| k != RESPAWNED_ENV && !extra_env.iter().any(|(e, _)| e == k))
+            .filter(|(k, _)| {
+                ![RESPAWNED_ENV, OS_ACTIVITY_MODE_ENV, ORIGINAL_OS_ACTIVITY_MODE_ENV].contains(&k.as_str())
+                    && !extra_env.iter().any(|(e, _)| e == k)
+            })
             .map(|(k, v)| format!("{k}={v}"))
             .chain(std::iter::once(format!("{RESPAWNED_ENV}=1")))
+            .chain(std::iter::once(format!("{OS_ACTIVITY_MODE_ENV}=disable")))
+            .chain(
+                original_os_activity_mode
+                    .map(|original| format!("{ORIGINAL_OS_ACTIVITY_MODE_ENV}={original}")),
+            )
             .chain(extra_env.iter().map(|(k, v)| format!("{k}={v}"))),
     )?;
 

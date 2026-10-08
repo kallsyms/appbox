@@ -6,7 +6,7 @@ use crate::hyperpom::memory::{PhysMemAllocator, VirtMemAllocator};
 use anyhow::Result;
 use mmap_fixed_fixed::MemoryMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -76,6 +76,47 @@ pub fn disarm_vtimer(vcpu: &av::Vcpu) -> Result<()> {
 }
 
 const CNTV_CTL_ENABLE: u64 = 1;
+
+/// Host memory the guest got from a syscall without appbox choosing where, e.g. a mach message's
+/// out-of-line memory, which the kernel puts anywhere. Syscalls can finish on any host thread
+/// (see `threads`), none of which may have the VM to hand, so whichever vCPU runs next maps it.
+static UNMAPPED_HOST_MEMORY: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static HAS_UNMAPPED_HOST_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// Holds [`map_before_next_run`]'s lock, e.g. so no other host thread holds it as the process
+/// forks.
+pub(crate) fn lock_unmapped_host_memory() -> MutexGuard<'static, Vec<(u64, u64)>> {
+    lock(&UNMAPPED_HOST_MEMORY)
+}
+
+/// Has host memory at `addr` mapped 1:1 into the VM before any guest thread runs again.
+pub(crate) fn map_before_next_run(addr: u64, size: u64) {
+    lock(&UNMAPPED_HOST_MEMORY).push((addr, size));
+    HAS_UNMAPPED_HOST_MEMORY.store(true, Ordering::Release);
+}
+
+const HOST_PAGE_SIZE: u64 = 0x4000;
+
+// A trapped MSR/MRS's ISS (see the Arm ARM's ESR_ELx, EC 0b011000): Op0, Op2, Op1, CRn, Rt, CRm
+// and the direction, 1 for a read.
+const ISS_MASK: u64 = 0x1ff_ffff;
+const ISS_SYSREG_RT: u64 = 0x1f << 5;
+
+const fn mrs_iss(op0: u64, op1: u64, crn: u64, crm: u64, op2: u64) -> u64 {
+    op0 << 20 | op2 << 17 | op1 << 14 | crn << 10 | crm << 1 | 1
+}
+
+const MRS_CNTFRQ_EL0: u64 = mrs_iss(3, 3, 14, 0, 0);
+const MRS_CNTPCT_EL0: u64 = mrs_iss(3, 3, 14, 0, 1);
+const MRS_CNTVCT_EL0: u64 = mrs_iss(3, 3, 14, 0, 2);
+const MRS_CNTPCTSS_EL0: u64 = mrs_iss(3, 3, 14, 0, 5);
+const MRS_CNTVCTSS_EL0: u64 = mrs_iss(3, 3, 14, 0, 6);
+
+fn host_counter_frequency() -> u64 {
+    let frequency: u64;
+    unsafe { std::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency) };
+    frequency
+}
 
 // See the Arm ARM's MDSCR_EL1, DBGBCR<n>_EL1, DBGWCR<n>_EL1 and SPSR descriptions.
 pub(crate) const MDSCR_SS: u64 = 1 << 0;
@@ -185,6 +226,52 @@ impl Watchpoint {
     }
 }
 
+/// How many VMs (at most one) and vCPUs the process has, for [`no_vm`].
+static LIVE_VMS: AtomicUsize = AtomicUsize::new(0);
+static LIVE_VCPUS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the process has no VM, and no vCPUs. Forking or execing the host process with either
+/// panics the kernel, so neither may happen otherwise.
+pub(crate) fn no_vm() -> bool {
+    LIVE_VMS.load(Ordering::SeqCst) == 0 && LIVE_VCPUS.load(Ordering::SeqCst) == 0
+}
+
+/// The process's VM, counted in [`LIVE_VMS`].
+struct Vm(av::VirtualMachine);
+
+impl Vm {
+    fn new() -> Result<Self> {
+        let vm = av::VirtualMachine::new()?;
+        LIVE_VMS.fetch_add(1, Ordering::SeqCst);
+        Ok(Self(vm))
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        // The VirtualMachine (destroying the VM) is dropped right after this.
+        LIVE_VMS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Every vCPU the process has, whatever its VM, for [`kick_all`].
+static ALL_VCPUS: Mutex<Vec<av::VcpuInstance>> = Mutex::new(Vec::new());
+
+/// Has every vCPU leave the guest (its run returns), e.g. so that a signal is delivered.
+pub(crate) fn kick_all() {
+    let vcpus = lock(&ALL_VCPUS);
+    if !vcpus.is_empty() {
+        let _ = av::Vcpu::stop(&vcpus);
+    }
+}
+
+/// A vCPU, counted in [`LIVE_VCPUS`].
+fn new_vcpu() -> Result<av::Vcpu> {
+    let vcpu = av::Vcpu::new()?;
+    LIVE_VCPUS.fetch_add(1, Ordering::SeqCst);
+    Ok(vcpu)
+}
+
 /// What a VM's vCPUs share: guest memory and its page tables, and the VM itself.
 pub struct SharedVm {
     vma: Mutex<VirtMemAllocator>,
@@ -193,7 +280,7 @@ pub struct SharedVm {
     /// The vCPUs that exist, to kick them out of the guest when stopping.
     vcpus: Mutex<Vec<av::VcpuInstance>>,
     stopping: AtomicBool,
-    _vm: av::VirtualMachine,
+    _vm: Vm,
 }
 
 // SAFETY: what isn't thread-safe in here is only ever reached through its mutex: the Rcs in the
@@ -213,7 +300,9 @@ impl SharedVm {
     }
 
     /// Has every vCPU's [`VmManager::run`] return [`VmRunResult::Stopped`], now or once it's next
-    /// called.
+    /// called. They stop with their guest thread at EL0, between two of its instructions, so its
+    /// registers ([`crate::threads::Registers::save`]) are all there is to it, and it can carry on
+    /// from them, e.g. on another vCPU (see [`VmManager::suspend`]).
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::SeqCst);
         let vcpus = lock(&self.vcpus);
@@ -245,12 +334,32 @@ pub struct VmManager {
     watchpoints: Vec<Option<Watchpoint>>,
 }
 
+/// A VM's guest memory, without the VM, which [`VmManager::suspend`] destroyed (leaving the
+/// process with none), for [`VmManager::resume`] to put into a new one: e.g. on both sides of
+/// forking the host process, which mustn't have a VM (see [`no_vm`]).
+pub struct SuspendedVm {
+    vma: VirtMemAllocator,
+    mappings: Vec<Rc<MemoryMap>>,
+    /// The suspended vCPU's own state, which isn't its thread's registers.
+    run_overhead: Option<u64>,
+    guest_instructions: u64,
+    breakpoints: Vec<Option<u64>>,
+    watchpoints: Vec<Option<Watchpoint>>,
+}
+
+impl SuspendedVm {
+    /// Guest memory, with no VM to change: see [`VirtMemAllocator::forget_1to1`].
+    pub(crate) fn vma(&mut self) -> &mut VirtMemAllocator {
+        &mut self.vma
+    }
+}
+
 impl VmManager {
     /// Creates the process's VM (there can only be one at a time), with a first vCPU on the
     /// calling thread.
     pub fn new() -> Result<Self> {
-        let vm = av::VirtualMachine::new()?;
-        let mut vcpu = av::Vcpu::new()?;
+        let vm = Vm::new()?;
+        let mut vcpu = new_vcpu()?;
         let pma = PhysMemAllocator::new(0x1000_0000)?;
         let mut vma = VirtMemAllocator::new(pma)?;
 
@@ -268,15 +377,79 @@ impl VmManager {
         Ok(Self::with_vcpu(vcpu, shared))
     }
 
+    /// Destroys the VM, which only this vCPU may still be using, keeping guest memory (see
+    /// [`SuspendedVm`]). The thread on the vCPU is left behind: save its registers first.
+    pub fn suspend(self) -> Result<SuspendedVm> {
+        let shared = self.shared.clone();
+        let suspended = (
+            self.run_overhead,
+            self.guest_instructions,
+            self.breakpoints.clone(),
+            self.watchpoints.clone(),
+        );
+        // Destroys the vCPU, which must be gone before the VM.
+        drop(self);
+        let shared = Arc::try_unwrap(shared)
+            .map_err(|_| anyhow::anyhow!("other vCPUs are still using the VM"))?;
+        let SharedVm {
+            vma,
+            mappings,
+            vcpus,
+            stopping: _,
+            _vm,
+        } = shared;
+        anyhow::ensure!(
+            lock(&vcpus).is_empty(),
+            "other vCPUs are still using the VM"
+        );
+        drop(_vm);
+        let (run_overhead, guest_instructions, breakpoints, watchpoints) = suspended;
+        Ok(SuspendedVm {
+            vma: vma.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            mappings: mappings
+                .into_inner()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            run_overhead,
+            guest_instructions,
+            breakpoints,
+            watchpoints,
+        })
+    }
+
+    /// Creates the process's VM with `suspended`'s memory, as it was, and a vCPU on the calling
+    /// thread like the one suspended (apart from its thread's registers: restore those).
+    pub fn resume(suspended: SuspendedVm) -> Result<Self> {
+        let vm = Vm::new()?;
+        let mut vcpu = new_vcpu()?;
+        let mut vma = suspended.vma;
+        vma.map_into_vm()?;
+        vma.init(&mut vcpu, false)?;
+        let shared = Arc::new(SharedVm {
+            vma: Mutex::new(vma),
+            mappings: Mutex::new(suspended.mappings),
+            vcpus: Mutex::new(Vec::new()),
+            stopping: AtomicBool::new(false),
+            _vm: vm,
+        });
+        let mut manager = Self::with_vcpu(vcpu, shared);
+        manager.run_overhead = suspended.run_overhead;
+        manager.guest_instructions = suspended.guest_instructions;
+        manager.breakpoints = suspended.breakpoints;
+        manager.watchpoints = suspended.watchpoints;
+        manager.arm_debug_registers()?;
+        Ok(manager)
+    }
+
     /// Adds a vCPU to `shared`'s VM, on (and only usable by) the calling thread.
     pub fn attach(shared: &Arc<SharedVm>) -> Result<Self> {
-        let mut vcpu = av::Vcpu::new()?;
+        let mut vcpu = new_vcpu()?;
         shared.vma().init(&mut vcpu, false)?;
         Ok(Self::with_vcpu(vcpu, shared.clone()))
     }
 
     fn with_vcpu(vcpu: av::Vcpu, shared: Arc<SharedVm>) -> Self {
         lock(&shared.vcpus).push(vcpu.get_instance());
+        lock(&ALL_VCPUS).push(vcpu.get_instance());
         Self {
             vcpu,
             shared,
@@ -514,8 +687,13 @@ impl VmManager {
 
     fn run_to_exit(&mut self) -> Result<VmRunResult> {
         loop {
-            if self.shared.stopping() {
+            // In appbox's exception vectors, part of the thread's state is in EL1 registers that
+            // aren't saved, so it runs on until it's back at EL0 (or at its syscall).
+            if self.shared.stopping() && self.vcpu.get_reg(av::Reg::CPSR)? & PSTATE_MODE == 0 {
                 return Ok(VmRunResult::Stopped);
+            }
+            if HAS_UNMAPPED_HOST_MEMORY.load(Ordering::Acquire) {
+                self.map_unmapped_host_memory()?;
             }
             if self.vma().take_caches_stale() {
                 Caches::invalidate(&mut self.vcpu)?;
@@ -552,6 +730,7 @@ impl VmManager {
                     {
                         continue;
                     }
+                    ExceptionClass::HvcA64 if self.emulate_counter_read()? => continue,
                     ExceptionClass::HvcA64
                         if self.vcpu.get_sys_reg(av::SysReg::ESR_EL1)? == crate::trap::SVC_ESR =>
                     {
@@ -599,6 +778,56 @@ impl VmManager {
         Ok(())
     }
 
+    /// See [`map_before_next_run`].
+    fn map_unmapped_host_memory(&mut self) -> Result<()> {
+        let unmapped = {
+            let mut unmapped = lock(&UNMAPPED_HOST_MEMORY);
+            HAS_UNMAPPED_HOST_MEMORY.store(false, Ordering::Release);
+            std::mem::take(&mut *unmapped)
+        };
+        let mut vma = self.vma();
+        for (addr, size) in unmapped {
+            let start = addr & !(HOST_PAGE_SIZE - 1);
+            let end = (addr + size).next_multiple_of(HOST_PAGE_SIZE);
+            // Lazily, which copies each page first: the kernel may have shared them
+            // copy-on-write with another mapping, which hv_vm_map can refuse (see
+            // `VirtMemAllocator::fault_in_lazy_1to1`).
+            vma.map_1to1_lazy(start, (end - start) as usize, av::MemPerms::RWX)?;
+        }
+        Ok(())
+    }
+
+    /// Emulates the guest reading the system counter (or its frequency), which traps to appbox's
+    /// vectors: CNTKCTL_EL1 leaves the counters inaccessible at EL0. libSystem doesn't read them
+    /// (the commpage says there's no user timebase, so it asks the kernel instead), but some
+    /// programs do themselves, e.g. JavaScriptCore. They get what the kernel would give:
+    /// the host's mach_absolute_time and counter frequency. Returns whether it was such a read.
+    fn emulate_counter_read(&mut self) -> Result<bool> {
+        let esr = self.vcpu.get_sys_reg(av::SysReg::ESR_EL1)?;
+        if ExceptionClass::from(esr >> 26) != ExceptionClass::MsrMrsSysTrap {
+            return Ok(false);
+        }
+        let iss = esr & ISS_MASK;
+        let value = match iss & !ISS_SYSREG_RT {
+            MRS_CNTFRQ_EL0 => host_counter_frequency(),
+            MRS_CNTPCT_EL0 | MRS_CNTVCT_EL0 | MRS_CNTPCTSS_EL0 | MRS_CNTVCTSS_EL0 => unsafe {
+                nix::libc::mach_absolute_time()
+            },
+            _ => return Ok(false),
+        };
+        let rt = ((iss & ISS_SYSREG_RT) >> 5) as usize;
+        // Register 31 is xzr here.
+        if let Some(&reg) = crate::threads::X_REGS.get(rt) {
+            self.vcpu.set_reg(reg, value)?;
+        }
+        // Back to EL0, past the mrs.
+        let elr = self.vcpu.get_sys_reg(av::SysReg::ELR_EL1)?;
+        self.vcpu.set_reg(av::Reg::PC, elr + 4)?;
+        self.vcpu
+            .set_reg(av::Reg::CPSR, self.vcpu.get_sys_reg(av::SysReg::SPSR_EL1)?)?;
+        Ok(true)
+    }
+
     /// Where to resume the guest at EL0 to have it continue from `pc`; see [`exclusive`].
     fn resume_address(&self, pc: u64) -> u64 {
         let read = |addr| {
@@ -624,6 +853,9 @@ impl Drop for VmManager {
         let _ = self.shutdown();
         let instance = self.vcpu.get_instance();
         lock(&self.shared.vcpus).retain(|&vcpu| vcpu != instance);
+        lock(&ALL_VCPUS).retain(|&vcpu| vcpu != instance);
+        // The vCPU itself is destroyed right after this.
+        LIVE_VCPUS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -682,6 +914,75 @@ mod tests {
         vm.vma().map_1to1(page(1), 2 * HOST_PAGE, av::MemPerms::RWX)?;
         assert_eq!(vm.vma().read_qword(page(2))?, 2);
         assert_eq!(vm.vma().one_to_one_host_pages(page(0), data.len()).len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn suspended_vms_resume_on_both_sides_of_a_fork() -> Result<()> {
+        // Forking after using Hypervisor.framework needs os_log off from the process's start (see
+        // crate::respawn), and no other tests running meanwhile, so this runs in a process of its
+        // own.
+        const ALONE: &str = "APPBOX_TEST_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "vm::tests::suspended_vms_resume_on_both_sides_of_a_fork"])
+                .env(ALONE, "1")
+                .env("OS_ACTIVITY_MODE", "disable")
+                .status()?;
+            anyhow::ensure!(status.success(), "{status}");
+            return Ok(());
+        }
+
+        const STR_X3_X2: u32 = 0xf9000043;
+        let _guard = VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let code_region = host_map(None, HOST_PAGE)?;
+        let code = code_region.data() as *mut u32;
+        unsafe {
+            code.write(LDR_X1_X2);
+            code.add(1).write(STR_X3_X2);
+            code.add(2).write(BRK_0);
+        }
+        let data_region = host_map(None, HOST_PAGE)?;
+        let data = data_region.data() as *mut u64;
+        unsafe { data.write(1) };
+
+        let mut vm = VmManager::new()?;
+        vm.vma()
+            .map_1to1(code as u64, code_region.len(), av::MemPerms::RWX)?;
+        vm.vma()
+            .map_1to1(data as u64, HOST_PAGE, av::MemPerms::RWX)?;
+        let cpsr = vm.vcpu.get_reg(av::Reg::CPSR)?;
+        // Loads the data into x1 and stores `value` over it.
+        let swap = |vm: &mut VmManager, value: u64| -> Result<u64> {
+            vm.vcpu.set_reg(av::Reg::CPSR, cpsr)?;
+            vm.vcpu.set_reg(av::Reg::PC, code as u64)?;
+            vm.vcpu.set_reg(av::Reg::X2, data as u64)?;
+            vm.vcpu.set_reg(av::Reg::X3, value)?;
+            anyhow::ensure!(matches!(vm.run()?, VmRunResult::Brk));
+            Ok(vm.vcpu.get_reg(av::Reg::X1)?)
+        };
+        assert_eq!(swap(&mut vm, 10)?, 1);
+
+        let suspended = vm.suspend()?;
+        assert!(no_vm());
+        match unsafe { nix::unistd::fork() }? {
+            nix::unistd::ForkResult::Child => {
+                let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<bool> {
+                    let mut vm = VmManager::resume(suspended)?;
+                    Ok(swap(&mut vm, 20)? == 10 && swap(&mut vm, 0)? == 20)
+                }));
+                unsafe { nix::libc::_exit(if matches!(ok, Ok(Ok(true))) { 0 } else { 1 }) };
+            }
+            nix::unistd::ForkResult::Parent { child } => {
+                let mut vm = VmManager::resume(suspended)?;
+                assert_eq!(swap(&mut vm, 30)?, 10);
+                let status = nix::sys::wait::waitpid(child, None)?;
+                assert_eq!(status, nix::sys::wait::WaitStatus::Exited(child, 0));
+                // The child's writes were its own.
+                assert_eq!(swap(&mut vm, 0)?, 30);
+            }
+        }
         Ok(())
     }
 

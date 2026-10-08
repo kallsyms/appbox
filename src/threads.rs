@@ -14,11 +14,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 
 use crate::applevisor as av;
+use crate::signals::Pending;
 use crate::threading::ThreadingModel;
 use crate::trap::forward_syscall;
 use crate::workq::EventSource;
@@ -32,7 +34,7 @@ pub(crate) const MAIN_THREAD: ThreadId = 0;
 /// A syscall's return registers: x0, x1 and the NZCV flags (carry set on error).
 pub(crate) type SyscallReturn = (u64, u64, u64);
 
-const X_REGS: [av::Reg; 31] = {
+pub(crate) const X_REGS: [av::Reg; 31] = {
     use av::Reg::*;
     [
         X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16, X17, X18, X19,
@@ -163,15 +165,27 @@ struct Proxy {
     jobs: Sender<Job>,
     /// The proxy's thread port name, i.e. the guest thread's.
     port: u32,
+    id: ThreadId,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        crate::signals::unregister(self.id);
+    }
 }
 
 impl Proxy {
-    fn spawn(id: ThreadId) -> Result<Self> {
+    /// Starts guest thread `id`'s proxy, with its signal mask `mask`, catching its signals in
+    /// `signals` (see crate::signals).
+    fn spawn(id: ThreadId, mask: u32, signals: Arc<Pending>) -> Result<Self> {
         let (jobs, pending) = channel::<Job>();
         let (port_tx, port_rx) = channel();
         std::thread::Builder::new()
             .name(format!("appbox-guest-{id}"))
             .spawn(move || {
+                crate::signals::set_host_mask(nix::libc::SIG_SETMASK, mask);
+                crate::signals::catch_for(&signals);
+                crate::signals::register(id, unsafe { nix::libc::pthread_self() }, signals.clone());
                 let _ = port_tx.send(unsafe { nix::libc::mach_thread_self() });
                 for job in pending {
                     let ret = forward_syscall(job.num, &job.args);
@@ -180,7 +194,7 @@ impl Proxy {
             })
             .context("spawning syscall proxy thread")?;
         let port = port_rx.recv().context("syscall proxy thread exited")?;
-        Ok(Self { jobs, port })
+        Ok(Self { jobs, port, id })
     }
 }
 
@@ -199,6 +213,10 @@ struct Thread {
     proxy: Proxy,
     tsd: u64,
     state: State,
+    /// Its signal mask, as the guest set it (its proxy's is the same, see crate::signals).
+    sigmask: u32,
+    /// Signals its proxy caught, to deliver to it.
+    signals: Arc<Pending>,
     /// In parallel: where the thread's host thread waits.
     mailbox: Option<Sender<Message>>,
 }
@@ -239,6 +257,8 @@ pub(crate) struct Threads {
     kevents_pending: BTreeSet<EventSource>,
     /// In parallel: threads' mailboxes that no host thread has taken yet.
     unclaimed_mailboxes: BTreeMap<ThreadId, Receiver<Message>>,
+    /// The signals the guest asked to restart syscalls after (`SA_RESTART`).
+    restarting_signals: u32,
 }
 
 fn apply_return(regs: &mut Registers, (ret0, ret1, flags): SyscallReturn) {
@@ -247,8 +267,29 @@ fn apply_return(regs: &mut Registers, (ret0, ret1, flags): SyscallReturn) {
     regs.cpsr = (regs.cpsr & !(0b1111 << 28)) | flags;
 }
 
+/// Finishes the syscall a thread blocked in (`regs` as it'll be once that returns, see
+/// [`State::Blocked`]): it returns `ret`, unless a signal caught for it (in `signals`) interrupted
+/// it and the guest asked for such syscalls to be made again (`restarting`, see
+/// [`crate::signals::restarts`]), in which case it's back at its `svc` to make it again once the
+/// handler returns.
+fn finish_syscall(regs: &mut Registers, ret: SyscallReturn, signals: &Pending, restarting: u32) {
+    // x16 is still the syscall's number.
+    let num = regs.x[16];
+    if crate::signals::interrupted(ret)
+        && crate::signals::restarts(num)
+        && signals.bits() & restarting != 0
+    {
+        regs.pc -= 4;
+        return;
+    }
+    apply_return(regs, ret);
+}
+
 impl Threads {
+    /// Starts with the calling thread's signal mask as the guest's (which then blocks every
+    /// signal the guest catches, as appbox's threads must, see crate::signals).
     pub(crate) fn new(model: ThreadingModel) -> Result<Self> {
+        let mask = crate::signals::block_for_appbox();
         let (messages_tx, messages) = channel();
         let mut threads = Self {
             model,
@@ -259,20 +300,24 @@ impl Threads {
             messages_tx,
             kevents_pending: BTreeSet::new(),
             unclaimed_mailboxes: BTreeMap::new(),
+            restarting_signals: 0,
         };
-        threads.add(MAIN_THREAD, 0, State::Running)?;
+        threads.add(MAIN_THREAD, 0, State::Running, mask)?;
         Ok(threads)
     }
 
-    fn add(&mut self, id: ThreadId, tsd: u64, state: State) -> Result<()> {
+    fn add(&mut self, id: ThreadId, tsd: u64, state: State, sigmask: u32) -> Result<()> {
         let mailbox = self.new_mailbox(id);
-        let proxy = Proxy::spawn(id)?;
+        let signals = Arc::new(Pending::new());
+        let proxy = Proxy::spawn(id, sigmask, signals.clone())?;
         self.threads.insert(
             id,
             Thread {
                 proxy,
                 tsd,
                 state,
+                sigmask,
+                signals,
                 mailbox,
             },
         );
@@ -294,9 +339,17 @@ impl Threads {
         self.model
     }
 
-    /// In parallel: the mailbox thread `id`'s host thread waits on.
+    /// In parallel: the mailbox thread `id`'s host thread waits on. One given back (see
+    /// [`Self::return_mailbox`]) may hold what was sent as the last host thread stopped (a stop
+    /// or a syscall completing), which is dealt with now.
     pub(crate) fn claim_mailbox(&mut self, id: ThreadId) -> Option<Receiver<Message>> {
-        self.unclaimed_mailboxes.remove(&id)
+        let mailbox = self.unclaimed_mailboxes.remove(&id)?;
+        while let Ok(message) = mailbox.try_recv() {
+            if let Message::Completed(_, ret) = message {
+                self.completed(id, ret);
+            }
+        }
+        Some(mailbox)
     }
 
     /// In parallel: gives the current thread a new mailbox (e.g. to run on another host thread
@@ -314,12 +367,41 @@ impl Threads {
     }
 
     /// Takes the channel kevents (and, time-shared, threads' syscalls) are reported on, for
-    /// someone else to wait on (in parallel, where no scheduler does), replacing it.
+    /// someone else to wait on (in parallel, where no scheduler does), until they give it back
+    /// with [`Self::return_messages`].
     pub(crate) fn take_messages(&mut self) -> Receiver<Message> {
+        if let Some(messages) = self.messages.take() {
+            return messages;
+        }
+        // Whoever took it last is gone without giving it back.
         let (messages_tx, messages) = channel();
         self.messages_tx = messages_tx;
-        self.messages.take();
         messages
+    }
+
+    /// Gives back what [`Self::take_messages`] took, e.g. once the process stopped for a fork:
+    /// kevent sources still report on it.
+    pub(crate) fn return_messages(&mut self, messages: Receiver<Message>) {
+        self.messages = Some(messages);
+    }
+
+    /// In parallel: gives back thread `id`'s mailbox, which its host thread waited on until it
+    /// stopped, for the next host thread to run it (see [`Self::unclaimed`]): a syscall it's
+    /// blocked in still reports there.
+    pub(crate) fn return_mailbox(&mut self, id: ThreadId, mailbox: Receiver<Message>) {
+        if self.threads.contains_key(&id) {
+            self.unclaimed_mailboxes.insert(id, mailbox);
+        }
+    }
+
+    /// In parallel: the threads (but the current one) with no host thread running them, e.g.
+    /// because the process stopped for a fork.
+    pub(crate) fn unclaimed(&self) -> Vec<ThreadId> {
+        self.unclaimed_mailboxes
+            .keys()
+            .copied()
+            .filter(|&id| Some(id) != self.current)
+            .collect()
     }
 
     /// In parallel: tells every thread's host thread to stop, and whoever took the messages.
@@ -355,13 +437,64 @@ impl Threads {
 
     /// In parallel: thread `id`'s forwarded syscall returned `ret`.
     pub(crate) fn completed(&mut self, id: ThreadId, ret: SyscallReturn) {
+        let restarting = self.restarting_signals;
         let Some(thread) = self.threads.get_mut(&id) else {
             return;
         };
         if let State::Blocked(regs) = &mut thread.state {
             let mut regs = std::mem::take(regs);
-            apply_return(&mut regs, ret);
+            finish_syscall(&mut regs, ret, &thread.signals, restarting);
             thread.state = State::Runnable(regs);
+        }
+    }
+
+    /// Thread `id`'s signal mask (see [`Thread::sigmask`]).
+    pub(crate) fn sigmask(&self, id: ThreadId) -> u32 {
+        self.threads.get(&id).map_or(0, |thread| thread.sigmask)
+    }
+
+    /// Sets thread `id`'s signal mask, which its proxy's must be set to as well.
+    pub(crate) fn set_sigmask(&mut self, id: ThreadId, mask: u32) {
+        if let Some(thread) = self.threads.get_mut(&id) {
+            thread.sigmask = mask & !crate::signals::CANT_MASK;
+        }
+    }
+
+    /// The signals caught for thread `id`.
+    pub(crate) fn signals(&self, id: ThreadId) -> Option<Arc<Pending>> {
+        self.threads.get(&id).map(|thread| thread.signals.clone())
+    }
+
+    /// The signals the guest wants syscalls restarted after (see [`finish_syscall`]).
+    pub(crate) fn set_restarting_signals(&mut self, signals: u32) {
+        self.restarting_signals = signals;
+    }
+
+    /// Whether, having returned `ret` with signals caught for thread `id`, syscall `num` is to be
+    /// made again (see [`finish_syscall`]).
+    pub(crate) fn restarts(&self, id: ThreadId, num: u64, ret: SyscallReturn) -> bool {
+        crate::signals::interrupted(ret)
+            && crate::signals::restarts(num)
+            && self.threads.get(&id).is_some_and(|thread| {
+                thread.signals.bits() & self.restarting_signals != 0
+            })
+    }
+
+    /// Runs syscall `num` on thread `id`'s proxy (e.g. to set its signal mask), waiting for it,
+    /// which must not block. The proxy must be idle, i.e. the thread isn't blocked in a syscall.
+    pub(crate) fn run_on_proxy(&self, id: ThreadId, num: u64, args: &[u64; 16]) -> Result<SyscallReturn> {
+        let thread = self.threads.get(&id).context("no such thread")?;
+        let (reply, replies) = channel();
+        thread
+            .proxy
+            .jobs
+            .send(Job { num, args: *args, reply })
+            .context("syscall proxy thread exited")?;
+        loop {
+            match replies.recv().context("syscall proxy thread exited")? {
+                Message::Completed(_, ret) => return Ok(ret),
+                _ => continue,
+            }
         }
     }
 
@@ -395,9 +528,13 @@ impl Threads {
 
     /// Adds a thread, runnable with the registers `regs` gets from its thread port.
     /// In parallel, its host thread is to be started with [`Self::claim_mailbox`].
-    pub(crate) fn spawn(&mut self, regs: impl FnOnce(u32) -> Registers) -> Result<ThreadId> {
+    pub(crate) fn spawn(
+        &mut self,
+        sigmask: u32,
+        regs: impl FnOnce(u32) -> Registers,
+    ) -> Result<ThreadId> {
         let id = self.next_id;
-        self.add(id, 0, State::Parked)?;
+        self.add(id, 0, State::Parked, sigmask)?;
         let regs = regs(self.threads[&id].proxy.port);
         self.threads.get_mut(&id).unwrap().tsd = regs.tpidrro;
         self.threads.get_mut(&id).unwrap().state = State::Runnable(regs);
@@ -423,6 +560,65 @@ impl Threads {
         let current = self.current;
         // A proxy stuck in a syscall stays so; its completion is ignored once it arrives.
         self.threads.retain(|&id, _| Some(id) == current);
+        self.unclaimed_mailboxes.retain(|&id, _| Some(id) == current);
+    }
+
+    /// The current thread's state as it calls `fork()` on `vcpu`: blocked in it until the fork is
+    /// done (see [`crate::fork`]), and still current.
+    pub(crate) fn forking(&mut self, vcpu: &av::Vcpu) -> Result<()> {
+        let regs = Registers::save_at_syscall(vcpu)?;
+        self.current_thread().state = State::Blocked(regs);
+        Ok(())
+    }
+
+    /// Has thread `id`, blocked in a syscall that never ran (e.g. a fork while the process was
+    /// already ending), make it again once it runs.
+    pub(crate) fn restart_syscall(&mut self, id: ThreadId) {
+        let Some(thread) = self.threads.get_mut(&id) else {
+            return;
+        };
+        if let State::Blocked(regs) = &mut thread.state {
+            let mut regs = std::mem::take(regs);
+            // Back to the `svc`.
+            regs.pc -= 4;
+            self.make_runnable(id, regs);
+        }
+    }
+
+    /// Takes thread `id`, which was running on `vcpu` until it stopped (see
+    /// [`crate::vm::SharedVm::stop`]), off it as runnable, to carry on later.
+    pub(crate) fn stopped(&mut self, id: ThreadId, vcpu: &av::Vcpu) -> Result<()> {
+        if let Some(thread) = self.threads.get_mut(&id) {
+            if matches!(thread.state, State::Running) {
+                thread.state = State::Runnable(Registers::save(vcpu)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// In the child of a fork: only the current thread is left. It needs a new proxy and (in
+    /// parallel) mailbox, since the host threads that served it are the parent's.
+    pub(crate) fn fork_child(&mut self) -> Result<()> {
+        let id = self.current();
+        // What the parent's host threads used is left alone rather than dropped, in case one of
+        // them was using it as the process forked (e.g. holding a lock in a channel).
+        let mut threads = std::mem::take(&mut self.threads);
+        let mut thread = threads.remove(&id).expect("the current thread exists");
+        std::mem::forget(threads);
+        std::mem::forget(std::mem::take(&mut self.unclaimed_mailboxes));
+        let (messages_tx, messages) = channel();
+        std::mem::forget(std::mem::replace(&mut self.messages_tx, messages_tx));
+        std::mem::forget(self.messages.replace(messages));
+        self.kevents_pending.clear();
+        // A new process has nothing pending, and the parent's proxy may be catching for it still.
+        let signals = Arc::new(Pending::new());
+        let proxy = Proxy::spawn(id, thread.sigmask, signals.clone())?;
+        std::mem::forget(std::mem::replace(&mut thread.signals, signals));
+        std::mem::forget(std::mem::replace(&mut thread.proxy, proxy));
+        let mailbox = self.new_mailbox(id);
+        std::mem::forget(std::mem::replace(&mut thread.mailbox, mailbox));
+        self.threads.insert(id, thread);
+        Ok(())
     }
 
     /// Runs a syscall on the current thread's proxy. If `may_block` and it doesn't return
@@ -499,7 +695,7 @@ impl Threads {
                 };
                 if let State::Blocked(regs) = &mut thread.state {
                     let mut regs = std::mem::take(regs);
-                    apply_return(&mut regs, ret);
+                    finish_syscall(&mut regs, ret, &thread.signals, self.restarting_signals);
                     self.make_runnable(id, regs);
                 }
             }

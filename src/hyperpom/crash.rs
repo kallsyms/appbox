@@ -9,4 +9,7 @@ pub enum ExitKind {
     ThreadExit,
     /// The guest called `execve()`; see [`crate::exec`].
     Exec(crate::exec::ExecRequest),
+    /// The guest called `fork()` (or `vfork()`), which is done once all its threads are off
+    /// their vCPUs; see [`crate::fork`].
+    Fork,
 }

@@ -2,7 +2,7 @@
 //!
 //! [`Guest`] does everything a guest needs: the VM and its memory, loading the program and the
 //! shared cache, handling its syscalls, running its threads (time-shared or in parallel), exec,
-//! and the processes it spawns. An embedder observes and steers it through [`Hooks`] (syscalls,
+//! fork, and the processes it spawns. An embedder observes and steers it through [`Hooks`] (syscalls,
 //! stops, faults and so on) and, when threads are time-shared, a [`Scheduler`] (which thread runs,
 //! and for how long, down to exact instructions).
 //!
@@ -26,6 +26,7 @@ use nix::sys::signal::Signal;
 
 pub use crate::checkpoint::Checkpoint;
 pub use crate::exec::ExecRequest;
+pub use crate::signals::SignalDelivery;
 use crate::hyperpom::crash::ExitKind;
 pub use crate::symbols::Symbolication;
 pub use crate::threading::ThreadingModel;
@@ -283,9 +284,25 @@ pub trait Hooks: Send {
         Ok(Resume::End(fault.crash()))
     }
 
+    /// A signal was delivered to the thread: it's at the start of libsystem's trampoline, which
+    /// calls the handler.
+    fn signal(&mut self, _t: &mut ThreadCx, _delivery: &SignalDelivery) -> Result<()> {
+        Ok(())
+    }
+
     /// Once the guest has exec'd, from the new image's first instruction.
     fn exec(&mut self, _t: &mut ThreadCx, _request: &ExecRequest) -> Result<()> {
         Ok(())
+    }
+
+    /// In the child of a guest `fork()` (or `vfork()`), before the forking thread (its only one)
+    /// carries on, and before [`Self::syscall_done`] for the fork, there and in the parent.
+    ///
+    /// The child starts with copies of the parent's hooks, along with the rest of its memory and
+    /// its file descriptors, so hooks whose state only makes sense in the process they started in
+    /// (e.g. recording it) should [`ForkChild::Drop`] themselves.
+    fn fork_child(&mut self, _t: &mut ThreadCx) -> Result<ForkChild> {
+        Ok(ForkChild::Keep)
     }
 
     /// When the guest is about to end, which a hook may prevent by restoring a checkpoint (see
@@ -293,6 +310,15 @@ pub trait Hooks: Send {
     fn ending(&mut self, _t: &mut ThreadCx, end: &GuestEnd) -> Result<Resume> {
         Ok(Resume::End(end.clone()))
     }
+}
+
+/// Whether hooks (or a scheduler) carry on in the child of a fork; see [`Hooks::fork_child`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkChild {
+    Keep,
+    /// Drop them: hooks aren't called again, and a scheduler is replaced with the default
+    /// [`RoundRobin`].
+    Drop,
 }
 
 /// How far the thread on the vCPU may run, from [`Scheduler::slice`].
@@ -379,6 +405,11 @@ pub trait Scheduler: Send {
     /// Which of the `runnable` threads (in round-robin order after `from`) to switch to.
     fn next_thread(&mut self, _from: Option<ThreadId>, runnable: &[ThreadId]) -> ThreadId {
         runnable[0]
+    }
+
+    /// In the child of a fork, like [`Hooks::fork_child`].
+    fn fork_child(&mut self, _t: &mut ThreadCx) -> Result<ForkChild> {
+        Ok(ForkChild::Keep)
     }
 }
 
@@ -479,6 +510,7 @@ impl GuestBuilder {
                 scheduler,
                 ending: Mutex::new(None),
                 pending: Mutex::new(Some(drive::Pending::Start)),
+                forking: Mutex::new(Default::default()),
             }),
             count_instructions: self.count_instructions,
         })
@@ -536,34 +568,136 @@ impl Guest {
     /// Runs the guest (through its execs) until it ends.
     pub fn run(self) -> Result<GuestEnd> {
         let Guest {
-            mut vm,
-            mut loader,
-            mut handler,
+            vm,
+            loader,
+            handler,
             shared,
             count_instructions,
         } = self;
+        Running {
+            loader,
+            handler,
+            shared,
+            count_instructions,
+        }
+        .run(vm)
+    }
+}
+
+/// A guest being run by [`Guest::run`], but for its VM.
+struct Running {
+    loader: Arc<crate::loader::Loader>,
+    handler: DefaultTrapHandler,
+    shared: Arc<drive::Shared>,
+    count_instructions: bool,
+}
+
+/// What a fork's child carries on with, moved to a new host thread (see
+/// [`crate::fork::resume_child`]).
+struct RunningForkChild(Running, crate::vm::SuspendedVm);
+
+// SAFETY: the suspended VM's memory bookkeeping isn't thread-safe (it's Rc-counted), but it's
+// moved whole to the one thread that carries on with it, and nothing else in the child refers to
+// it.
+unsafe impl Send for RunningForkChild {}
+
+impl Running {
+    /// Runs the guest from `vm` until it ends.
+    fn run(mut self, mut vm: VmManager) -> Result<GuestEnd> {
         let runner: Arc<crate::runner::ThreadRunner> = {
-            let shared = shared.clone();
+            let shared = self.shared.clone();
             Arc::new(move |vm: &mut VmManager, thread: &mut crate::runner::GuestThread, loader: &crate::loader::Loader| {
                 drive::Driver::new(vm, thread, loader, &shared).run()
             })
         };
         loop {
             let exit;
-            (exit, handler) = handler.run(&mut vm, &loader, &runner)?;
+            (exit, self.handler) = self.handler.run(&mut vm, &self.loader, &runner)?;
             match exit {
                 ExitKind::Exec(request) => {
-                    let old = Arc::into_inner(loader).context("guest threads outlived an exec")?;
+                    let old =
+                        Arc::into_inner(self.loader).context("guest threads outlived an exec")?;
                     let new;
-                    (vm, new) = crate::exec::exec(vm, old, &mut handler, &request)?;
-                    if count_instructions {
+                    (vm, new) = crate::exec::exec(vm, old, &mut self.handler, &request)?;
+                    if self.count_instructions {
                         vm.count_instructions()?;
                     }
-                    loader = Arc::new(new);
-                    *lock(&shared.pending) = Some(drive::Pending::Exec(request));
+                    self.loader = Arc::new(new);
+                    *lock(&self.shared.pending) = Some(drive::Pending::Exec(request));
                 }
-                exit => return Ok(shared.take_ending(exit, &handler)),
+                ExitKind::Fork => {
+                    let thread = self.handler.current_thread();
+                    let call = lock(&self.shared.forking)
+                        .remove(&thread)
+                        .with_context(|| format!("thread {thread} isn't forking"))?;
+                    match crate::fork::fork(vm, &mut self.handler)? {
+                        crate::fork::Forked::Parent(parent_vm, returned) => {
+                            vm = parent_vm;
+                            *lock(&self.shared.pending) = Some(drive::Pending::Forked {
+                                thread,
+                                call,
+                                returned,
+                                child: false,
+                            });
+                        }
+                        crate::fork::Forked::Child(suspended) => {
+                            return RunningForkChild(self, suspended).run(thread, call);
+                        }
+                    }
+                }
+                exit => return Ok(self.shared.take_ending(exit, &self.handler)),
             }
         }
+    }
+}
+
+impl RunningForkChild {
+    /// Carries on in the child of thread `thread`'s fork `call`, on a new host thread, which this
+    /// one only joins (with `pthread_join`, which doesn't park).
+    ///
+    /// This thread can't carry on itself: Rust's std parks threads with a dispatch semaphore on
+    /// Apple platforms, and this one's has a Mach semaphore from the parent, which the child
+    /// doesn't inherit. Parking again (e.g. waiting on a channel for a syscall proxy) crashes the
+    /// child with "BUG IN CLIENT OF LIBDISPATCH: Use-after-free of dispatch_semaphore_t".
+    fn run(self, thread: ThreadId, call: Syscall) -> Result<GuestEnd> {
+        let pid = std::process::id();
+        std::thread::Builder::new()
+            .name("appbox-forked".into())
+            // As much as the main thread had.
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let end = self.carry_on(thread, call);
+                // Forked again (from this thread), and carried on in the new child: this thread
+                // is all that's left of it, and nothing's waiting to hand the end to the
+                // embedder, so it's up to this thread to end the process.
+                if std::process::id() != pid {
+                    match end {
+                        Ok(end) => end.end_process(),
+                        Err(err) => {
+                            eprintln!("Error: {err:?}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                end
+            })
+            .context("starting the forked child's host thread")?
+            .join()
+            .map_err(|panic| anyhow::anyhow!("the forked child's host thread panicked: {panic:?}"))?
+    }
+
+    fn carry_on(self, thread: ThreadId, call: Syscall) -> Result<GuestEnd> {
+        let RunningForkChild(mut running, suspended) = self;
+        let (vm, returned) = crate::fork::resume_child(suspended, &mut running.handler)?;
+        // The parent's other threads' forks, left undone (and to be made again), aren't the
+        // child's.
+        lock(&running.shared.forking).clear();
+        *lock(&running.shared.pending) = Some(drive::Pending::Forked {
+            thread,
+            call,
+            returned,
+            child: true,
+        });
+        running.run(vm)
     }
 }

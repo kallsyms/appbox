@@ -238,13 +238,13 @@ pub fn forward_syscall(num: u64, args: &[u64; 16]) -> (u64, u64, u64) {
 
     trace!("Forwarding syscall 0x{:x}(0x{:x?})", num, args);
     unsafe {
+        // The results stay in x0 and x1: copying them out to other registers would let the
+        // compiler pick x1 for ret0, clobbering ret1 before it's read.
         std::arch::asm!(
             "svc #0x80",
-            "mov {ret0}, x0",
-            "mov {ret1}, x1",
             "mrs {cflags}, NZCV",
-            in("x0") args[0],
-            in("x1") args[1],
+            inlateout("x0") args[0] => ret0,
+            inlateout("x1") args[1] => ret1,
             in("x2") args[2],
             in("x3") args[3],
             in("x4") args[4],
@@ -260,10 +260,16 @@ pub fn forward_syscall(num: u64, args: &[u64; 16]) -> (u64, u64, u64) {
             in("x14") args[14],
             in("x15") args[15],
             in("x16") num,
-            ret0 = lateout(reg) ret0,
-            ret1 = lateout(reg) ret1,
             cflags = lateout(reg) cflags,
         );
+    }
+
+    if num == syscalls::TRAP_mach_msg2 {
+        // SAFETY: the kernel just read (and wrote) the message.
+        for (addr, size) in unsafe { crate::mach::received_ool_memory(args, ret0) } {
+            trace!("1:1 map of {:x} {:x} due to out-of-line mach_msg2 memory", addr, size);
+            crate::vm::map_before_next_run(addr, size);
+        }
     }
 
     (ret0, ret1, cflags)
@@ -288,6 +294,8 @@ pub struct DefaultTrapHandler {
     /// In parallel, once running (see [`crate::runner`]): what starting threads' host threads
     /// takes.
     pub(crate) runtime: Option<crate::runner::Runtime>,
+    /// Threads that called sigsuspend, until their next syscall (see crate::signals).
+    suspended: std::collections::BTreeSet<ThreadId>,
 }
 
 /// Changes appbox made to guest memory itself while handling syscalls, which record/replay needs
@@ -303,9 +311,9 @@ pub struct GuestMemoryChanges {
 }
 
 pub(crate) const NSIG: usize = 32;
-const PSTATE_MODE_MASK: u64 = 0b1111;
-const SIG_DFL: u64 = 0;
-const SIG_IGN: u64 = 1;
+pub(crate) const PSTATE_MODE_MASK: u64 = 0b1111;
+pub(crate) const SIG_DFL: u64 = 0;
+pub(crate) const SIG_IGN: u64 = 1;
 
 /// A guest's action for a signal (`struct __sigaction`). Only its `SIG_DFL`/`SIG_IGN` are applied
 /// on the host: a handler would be guest code, which the host must never run.
@@ -400,6 +408,7 @@ impl DefaultTrapHandler {
             next_checkpoint: 0,
             pick_thread: None,
             runtime: None,
+            suspended: Default::default(),
         })
     }
 
@@ -489,11 +498,42 @@ impl DefaultTrapHandler {
         self.checkpoints.clear();
         self.pthread = None;
         // Like the kernel: caught signals revert to their default action, ignored ones stay so.
-        for action in &mut self.signals {
+        for (sig, action) in self.signals.iter_mut().enumerate().skip(1) {
             if action.handler != SIG_IGN {
+                if action.handler != SIG_DFL {
+                    unsafe { nix::libc::signal(sig as i32, nix::libc::SIG_DFL) };
+                }
                 *action = GuestSigaction::default();
             }
         }
+        self.update_restarting_signals();
+    }
+
+    /// Leaves only what the child of a fork has: the forking thread (the current one), and none
+    /// of the workqueue's host side (its kqueues, which a child doesn't inherit, or the thread
+    /// watching them). See [`crate::fork`].
+    pub(crate) fn prepare_for_fork_child(&mut self) -> Result<()> {
+        crate::signals::after_fork_child()?;
+        self.threads.fork_child()?;
+        self.fds.retain_thread(self.threads.current());
+        // Like the threads' (see Threads::fork_child), it's left alone rather than dropped.
+        std::mem::forget(std::mem::take(&mut self.workq));
+        // They're the parent's to go back to.
+        self.checkpoints.clear();
+        Ok(())
+    }
+
+    /// In a fork's child, with no VM: forgets the guest memory the child didn't inherit, as the
+    /// kernel left it out (e.g. what the guest mapped `VM_INHERIT_NONE`, like libtrace's buffer).
+    pub(crate) fn forget_uninherited_memory(&mut self, vma: &mut VirtMemAllocator) -> Result<()> {
+        for (addr, size) in self.mappings.clone() {
+            for (start, len) in crate::mach::unmapped_ranges(addr, size as u64) {
+                debug!("forked child didn't inherit guest memory {start:#x}+{len:#x}");
+                vma.forget_1to1(start, len as usize)?;
+                self.remove_mapping(start, len);
+            }
+        }
+        Ok(())
     }
 
     /// Releases the host memory backing everything the guest has mapped through this handler.
@@ -682,10 +722,14 @@ impl DefaultTrapHandler {
         Ok(true)
     }
 
-    /// Adds a guest thread, runnable with the registers `regs` gets from its thread port, and in
-    /// parallel starts its host thread.
-    pub(crate) fn spawn_thread(&mut self, regs: impl FnOnce(u32) -> Registers) -> Result<ThreadId> {
-        let id = self.threads.spawn(regs)?;
+    /// Adds a guest thread with signal mask `sigmask`, runnable with the registers `regs` gets
+    /// from its thread port, and in parallel starts its host thread.
+    pub(crate) fn spawn_thread(
+        &mut self,
+        sigmask: u32,
+        regs: impl FnOnce(u32) -> Registers,
+    ) -> Result<ThreadId> {
+        let id = self.threads.spawn(sigmask, regs)?;
         if self.threads.model() == ThreadingModel::Parallel {
             crate::runner::start_host_thread(self, id)?;
         }
@@ -771,7 +815,9 @@ impl DefaultTrapHandler {
         }
         let tsd = pthread + registration.tsd_offset as u64;
         let creator = Registers::save_at_syscall(vcpu)?;
-        let id = self.spawn_thread(|port| {
+        // Like the kernel, the creator's.
+        let sigmask = self.threads.sigmask(self.threads.current());
+        let id = self.spawn_thread(sigmask, |port| {
             let mut regs = Registers {
                 pc: registration.thread_start,
                 sp: stack,
@@ -864,23 +910,33 @@ impl DefaultTrapHandler {
                 return Err(nix::libc::EINVAL);
             }
 
-            let host_handler = if new.handler == SIG_IGN {
-                SIG_IGN
+            let handled = new.handler != SIG_DFL && new.handler != SIG_IGN;
+            let applied = if handled && crate::signals::caught_by_host(sig as i32) {
+                // Delivered to the guest's handler, see crate::signals.
+                crate::signals::catch(sig as i32, new.flags)
             } else {
-                SIG_DFL
+                // A fault's signal (or SIG_DFL) stays the host's default, since appbox's own
+                // faults must still kill it.
+                let host_handler = if new.handler == SIG_IGN {
+                    SIG_IGN
+                } else {
+                    SIG_DFL
+                };
+                let host_action = nix::libc::sigaction {
+                    sa_sigaction: host_handler as usize,
+                    sa_mask: new.mask,
+                    sa_flags: new.flags & !nix::libc::SA_SIGINFO,
+                };
+                match unsafe { nix::libc::sigaction(sig as i32, &host_action, std::ptr::null_mut()) } {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                }
             };
-            let host_action = nix::libc::sigaction {
-                sa_sigaction: host_handler as usize,
-                sa_mask: new.mask,
-                sa_flags: new.flags & !nix::libc::SA_SIGINFO,
-            };
-            if unsafe { nix::libc::sigaction(sig as i32, &host_action, std::ptr::null_mut()) } != 0
-            {
-                return Err(io::Error::last_os_error()
-                    .raw_os_error()
-                    .unwrap_or(nix::libc::EINVAL));
+            if let Err(err) = applied {
+                return Err(err.raw_os_error().unwrap_or(nix::libc::EINVAL));
             }
             self.signals[sig] = new;
+            self.update_restarting_signals();
         }
         if osa != 0 {
             // struct sigaction: handler, mask, flags.
@@ -973,6 +1029,13 @@ impl DefaultTrapHandler {
 
         let num = ctx.num;
         let mut args = ctx.args;
+        // Out of any sigsuspend it was in.
+        if !self.suspended.is_empty() {
+            let id = self.threads.current();
+            if self.suspended.remove(&id) {
+                crate::signals::suspending(id, None);
+            }
+        }
         debug!(
             "Incoming syscall ({}) {:x}(x{:x?})",
             syscalls::syscall_name(num).unwrap_or("<unknown>"),
@@ -1041,18 +1104,16 @@ impl DefaultTrapHandler {
                     handled = true;
                 }
             },
-            syscalls::SYS_execve
-            | syscalls::SYS___mac_execve
-            | syscalls::SYS_fork
-            | syscalls::SYS_vfork => {
-                let request = match num {
-                    // The child would have to be a copy of this process's guest.
-                    syscalls::SYS_fork | syscalls::SYS_vfork => Err(nix::libc::ENOTSUP),
-                    _ => read_exec_args(vma, args[0], args[1], args[2])
-                        .map_or(Err(nix::libc::EFAULT), |(path, argv, envp)| {
-                            ExecRequest::resolve(path, argv, envp)
-                        }),
-                };
+            // vfork's child may as well be a fork's: it can't tell.
+            syscalls::SYS_fork | syscalls::SYS_vfork => {
+                self.threads.forking(vcpu)?;
+                return Ok(SyscallResult::exit(ExitKind::Fork));
+            }
+            syscalls::SYS_execve | syscalls::SYS___mac_execve => {
+                let request = read_exec_args(vma, args[0], args[1], args[2])
+                    .map_or(Err(nix::libc::EFAULT), |(path, argv, envp)| {
+                        ExecRequest::resolve(path, argv, envp)
+                    });
                 match request {
                     Ok(request) => return Ok(SyscallResult::exit(ExitKind::Exec(request))),
                     Err(errno) => {
@@ -1122,6 +1183,51 @@ impl DefaultTrapHandler {
             syscalls::SYS_bsdthread_terminate => {
                 return self.bsdthread_terminate(vcpu, vma, loader, &args);
             }
+            syscalls::SYS_sigprocmask | syscalls::SYS___pthread_sigmask => {
+                match self.emulate_sigmask(vma, args[0], args[1], args[2])? {
+                    Ok(()) => ret0 = 0,
+                    Err(errno) => {
+                        ret0 = errno as u64;
+                        cflags = 1 << 29;
+                    }
+                }
+                handled = true;
+            }
+            syscalls::SYS_sigpending => {
+                match self.emulate_sigpending(vma, args[0])? {
+                    Ok(()) => ret0 = 0,
+                    Err(errno) => {
+                        ret0 = errno as u64;
+                        cflags = 1 << 29;
+                    }
+                }
+                handled = true;
+            }
+            syscalls::SYS_sigsuspend | syscalls::SYS_sigsuspend_nocancel => {
+                // Forwarded (it waits on the proxy, with this mask), but appbox's pump needs to
+                // know, to hand it signals held for the process (see crate::signals). Cleared on
+                // its next syscall.
+                let id = self.threads.current();
+                crate::signals::suspending(id, Some(args[0] as u32 & !crate::signals::CANT_MASK));
+                self.suspended.insert(id);
+            }
+            syscalls::SYS_sigreturn => {
+                match self.emulate_sigreturn(vcpu, vma, args[0], args[1])? {
+                    // Back where the handler interrupted it (or, for only the alternate stack
+                    // flag, returning 0).
+                    Ok(()) if args[1] == crate::signals::UC_SET_ALT_STACK
+                        || args[1] == crate::signals::UC_RESET_ALT_STACK =>
+                    {
+                        ret0 = 0
+                    }
+                    Ok(()) => return Ok(SyscallResult::resumed(0, 0, 0)),
+                    Err(errno) => {
+                        ret0 = errno as u64;
+                        cflags = 1 << 29;
+                    }
+                }
+                handled = true;
+            }
             syscalls::SYS_sigaction => {
                 match self.emulate_sigaction(vma, args[0], args[1], args[2]) {
                     Ok(()) => ret0 = 0,
@@ -1144,6 +1250,8 @@ impl DefaultTrapHandler {
             }
             syscalls::SYS_mmap => {
                 args[2] &= !PROT_EXEC;
+                // Nor does the host need JIT memory, which can't be MAP_FIXED (as below).
+                args[3] &= !(nix::libc::MAP_JIT as u64);
                 // Shared file mappings can't be copied into the VM page by page like private
                 // ones (see below), and hv_vm_map can refuse (or panic on) their pages. A
                 // read-only one is mapped privately instead: the only difference the guest could
@@ -1434,6 +1542,14 @@ impl DefaultTrapHandler {
             let id = self.threads.current();
             match self.threads.forward(vcpu, num, &args, may_block)? {
                 Forwarded::Returned(ret) => {
+                    if self.threads.restarts(id, num, ret) {
+                        // Made again once the handler of the signal that interrupted it returns,
+                        // as the guest asked (SA_RESTART).
+                        vcpu.set_reg(av::Reg::PC, ctx.elr - 4)?;
+                        vcpu.set_reg(av::Reg::CPSR, vcpu.get_sys_reg(av::SysReg::SPSR_EL1)?)?;
+                        let (ret0, ret1, cflags) = ret;
+                        return Ok(SyscallResult::resumed(ret0, ret1, cflags));
+                    }
                     if self.checkpointing() {
                         self.journal_opened(crate::fds::created_fds(vma, num, &args, ret));
                     }
@@ -1890,7 +2006,7 @@ mod tests {
     }
 
     #[test]
-    fn sigaction_records_guest_handlers_without_installing_them() -> Result<()> {
+    fn sigaction_records_guest_handlers_catching_them_for_the_guest() -> Result<()> {
         let _guard = VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let region = mmap_fixed_fixed::MemoryMap::new(
@@ -1926,9 +2042,14 @@ mod tests {
             })
         );
 
+        // Caught by appbox (see crate::signals), never running guest code on the host.
         let mut host_action: nix::libc::sigaction = unsafe { std::mem::zeroed() };
         unsafe { nix::libc::sigaction(sig as i32, std::ptr::null(), &mut host_action) };
-        assert_eq!(host_action.sa_sigaction, SIG_DFL as usize);
+        assert_ne!(host_action.sa_sigaction, SIG_DFL as usize);
+        assert_ne!(host_action.sa_sigaction, 0x1234_5678);
+        assert_ne!(host_action.sa_flags & nix::libc::SA_SIGINFO, 0);
+        assert_eq!(host_action.sa_flags & nix::libc::SA_RESTART, 0);
+        unsafe { nix::libc::signal(sig as i32, nix::libc::SIG_DFL) };
 
         handler.emulate_sigaction(&mut vm.vma(), sig, 0, osa).unwrap();
         assert_eq!(vm.vma().read_qword(osa)?, 0x1234_5678);

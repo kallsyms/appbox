@@ -55,6 +55,35 @@ impl GuestThread {
         }
     }
 
+    /// The thread was running on `vcpu` until it stopped (see [`crate::vm::SharedVm::stop`]):
+    /// saves where it got to, to carry on from later.
+    pub(crate) fn stopped(&self, vcpu: &crate::applevisor::Vcpu) -> Result<()> {
+        let id = self.current_thread();
+        self.handler().threads.stopped(id, vcpu)
+    }
+
+    /// In parallel: gives the thread's mailbox back, for the next host thread to run it.
+    fn return_mailbox(&mut self) {
+        if let Some(mailbox) = self.mailbox.take() {
+            self.handler().threads.return_mailbox(self.id, mailbox);
+        }
+    }
+
+    /// Delivers a signal caught for the thread to its handler, if there is one (see
+    /// crate::signals).
+    pub(crate) fn deliver_signal(
+        &mut self,
+        vm: &mut VmManager,
+    ) -> Result<Option<crate::signals::SignalDelivery>> {
+        let mut handler = self.handler();
+        if self.mailbox.is_some() {
+            handler.threads.set_current(self.id);
+        }
+        let shared = vm.shared().clone();
+        let delivery = handler.deliver_signal(&vm.vcpu, &mut shared.vma());
+        delivery
+    }
+
     /// Handles a syscall (see [`TrapHandler::handle_syscall`]). In parallel, a syscall that
     /// blocks (in the host, or one appbox emulates) returns once it's done, with its result
     /// already in the thread's registers.
@@ -142,40 +171,48 @@ impl Runtime {
 
     /// Runs guest thread `id` (waiting on `mailbox`) on a new vCPU, on the calling thread.
     fn run_thread(&self, id: ThreadId, mailbox: Receiver<Message>) {
+        let Some(handler) = self.handler.upgrade() else {
+            return;
+        };
+        let mut thread = GuestThread {
+            handler: handler.clone(),
+            id,
+            mailbox: Some(mailbox),
+        };
         let outcome = (|| {
-            let handler = self.handler.upgrade().context("trap handler gone")?;
             let mut vm = VmManager::attach(&self.vm)?;
-            let mut thread = GuestThread {
-                handler: handler.clone(),
-                id,
-                mailbox: Some(mailbox),
-            };
             let started = thread.wait(&handler, lock(&handler), &mut vm)?;
             if started.exit != ExitKind::Continue {
                 return Ok(started.exit);
             }
             (self.runner)(&mut vm, &mut thread, &self.loader)
         })();
+        thread.return_mailbox();
         if !matches!(outcome, Ok(ExitKind::ThreadExit)) {
             self.finish(outcome, id);
         }
     }
 
     /// Handles kevents arriving for the guest's workqueue and workloops, which a scheduler
-    /// otherwise would.
+    /// otherwise would, until the process stops.
     fn pump_kevents(&self, messages: Receiver<Message>) {
-        for message in messages {
+        while let Ok(message) = messages.recv() {
+            let Some(handler) = self.handler.upgrade() else {
+                return;
+            };
+            let mut handler = lock(&handler);
             match message {
                 Message::KeventsPending(source) => {
-                    let Some(handler) = self.handler.upgrade() else {
-                        return;
-                    };
-                    let mut handler = lock(&handler);
                     if let Err(err) = handler.kevents_pending(&mut self.vm.vma(), source) {
                         warn!("delivering kevents: {err:#}");
                     }
                 }
-                Message::Stop => return,
+                Message::Stop => {
+                    // Kevent sources keep reporting on it, for whoever carries on (e.g. after a
+                    // fork).
+                    handler.threads.return_messages(messages);
+                    return;
+                }
                 Message::Completed(..) | Message::Runnable => {}
             }
         }
@@ -183,11 +220,23 @@ impl Runtime {
 
     /// Ends the process with `outcome` (unless it already has), which thread `id` came to, and
     /// stops every thread.
+    ///
+    /// A fork gives way to anything else ending it (which leaves it undone), since the process
+    /// carries on after a fork. A fork that comes too late is left undone too, and made again once
+    /// its thread carries on.
     fn finish(&self, outcome: Result<ExitKind>, id: ThreadId) {
         {
             let mut ended = lock(&self.end.outcome);
-            if ended.is_none() {
-                *ended = Some((outcome, id));
+            let forking = matches!(*ended, Some((Ok(ExitKind::Fork), _)));
+            let fork = matches!(outcome, Ok(ExitKind::Fork));
+            match &*ended {
+                None => *ended = Some((outcome, id)),
+                Some(_) if forking && !fork => {
+                    let (_, forker) = ended.replace((outcome, id)).unwrap();
+                    self.restart_syscall(forker);
+                }
+                Some(_) if fork => self.restart_syscall(id),
+                Some(_) => {}
             }
         }
         self.end.ended.notify_all();
@@ -195,6 +244,13 @@ impl Runtime {
             lock(&handler).threads.stop_all();
         }
         self.vm.stop();
+    }
+
+    /// Has thread `id`, whose syscall (a fork) wasn't done, make it again once it carries on.
+    fn restart_syscall(&self, id: ThreadId) {
+        if let Some(handler) = self.handler.upgrade() {
+            lock(&handler).threads.restart_syscall(id);
+        }
     }
 
     /// Waits for the process to end, and for all its threads to stop.
@@ -277,6 +333,12 @@ impl DefaultTrapHandler {
                 })?;
             }
             guard.runtime = runtime.clone();
+            // Threads carrying on after the process stopped for a fork.
+            if runtime.is_some() {
+                for other in guard.threads.unclaimed() {
+                    start_host_thread(&mut guard, other)?;
+                }
+            }
             (id, mailbox, runtime)
         };
 
@@ -286,6 +348,7 @@ impl DefaultTrapHandler {
             mailbox,
         };
         let outcome = runner(vm, &mut main, loader);
+        main.return_mailbox();
         drop(main);
         let exit = match runtime {
             None => outcome?,

@@ -103,12 +103,71 @@ Execing a process with a live vCPU panics the kernel (a NULL VM dereference in
   fresh one, and applying close-on-exec.
 - A guest `posix_spawn` of a new process starts another pinned copy of the *host* program. That
   copy runs the requested guest (`APPBOX_SPAWN_REQUEST`), and the guest gets the real pid.
-- `fork` and `vfork` are refused.
 
-### Emulated sigaction
+### fork forks the host process, with no VM
+
+A guest `fork` (or `vfork`) has to fork the host process: the child needs a copy of guest memory,
+which is host memory. To never fork with Hypervisor.framework state around, it's done with none
+at all (`appbox::fork`), which `vm::no_vm` checks:
+- The forking thread blocks in its syscall, and every other thread stops. In parallel, each vCPU
+  stops back at EL0 (never partway through appbox's exception vectors), its thread's registers are
+  saved, and its host thread exits, handing back its mailbox so syscalls still in flight can report
+  to whichever host thread runs it next.
+- The VM and its last vCPU are destroyed (`VmManager::suspend`), keeping guest memory: page tables
+  (from the physical memory allocator) and 1:1 ranges are ordinary host memory.
+- After `fork`, each side creates a new VM and maps that memory into it as it was
+  (`VmManager::resume`): lazy ranges stay lazy, write-protected pages stay so. The child's memory is
+  the kernel's copy-on-write copy, as for any fork.
+- The parent carries on with all its threads (new host threads and vCPUs in parallel). The child
+  has only the forking thread, with a new syscall proxy, and none of the parent's workqueue host
+  side (kqueues aren't inherited). What the parent's host threads might have been using as it
+  forked is left alone rather than dropped.
+- Guest memory the child didn't inherit (the guest's own `VM_INHERIT_NONE` mappings, like its
+  libtrace buffer) is dropped from the child's VM, as the kernel dropped it from the host.
+
+The child of a process that has used Hypervisor.framework needs two more things:
+- **os_log off.** Creating a vCPU logs, and in a fork's child libtrace's lookups can point into its
+  buffer, which isn't inherited, crashing it (SIGBUS/SIGSEGV in `_os_log_find`, depending on which
+  threads made vCPUs before). `respawn` starts host processes with `OS_ACTIVITY_MODE=disable`, makes
+  libtrace read it (it only does on first use), then puts back what the embedder's environment had.
+  libtrace starts over in a fork's child, so each child turns it off again, or its own forks crash.
+- **A fresh host thread.** Rust's std parks threads with dispatch semaphores on Apple platforms. The
+  forking thread's has a Mach semaphore the child doesn't have, so its next park crashes the child
+  (`BUG IN CLIENT OF LIBDISPATCH: Use-after-free of dispatch_semaphore_t`). The child carries on in
+  a new thread, which the forking one only joins. When a child forks again, that thread is all its
+  child has, so it ends that process itself once the guest ends.
+- Hooks see `syscall_done` in both, after `Hooks::fork_child` in the child, where hooks (and a
+  scheduler) whose state belongs to the parent, like a recording, can drop themselves. A record/
+  replay embedder replaying a fork just returns the recorded pid, so nothing forks.
+
+This is pessimistic on purpose, and probably more than the kernel needs.
+
+### Signals delivered to guest handlers
 
 Forwarding `sigaction` would install guest code addresses as host signal handlers. The guest's
-actions are kept in the trap handler instead, and only `SIG_DFL`/`SIG_IGN` reach the host.
+actions are kept in the trap handler instead, and the kernel's part is left to the kernel
+(`appbox::signals`):
+- **Which thread.** Each guest thread's proxy has the guest thread's signal mask (appbox emulates
+  `sigprocmask`/`pthread_sigmask` to keep track of it, and sets the proxy's to match), and all of
+  appbox's own host threads block every signal a guest can catch. So the kernel picks a guest
+  thread's proxy, as it would the thread natively, and a syscall the proxy is in returns EINTR.
+- **Catching.** For a guest handler, the host's handler is appbox's: it notes the signal (and its
+  siginfo) as pending for that guest thread, and wakes a pump thread that kicks the vCPUs out of
+  the guest. Faults' signals (`SIGSEGV` and so on) stay the host's default, since appbox's own
+  faults must still crash it.
+- **Delivering.** Before a guest thread runs on, a pending signal gets a frame like xnu's sendsig
+  makes (siginfo, ucontext, mcontext; on the alternate stack with `SA_ONSTACK`), and the thread
+  runs libsystem's trampoline from its sigaction, which calls the handler and then `sigreturn`,
+  which appbox emulates. `SA_RESTART` makes an interrupted syscall again (for those xnu restarts);
+  `SA_NODEFER`, `SA_RESETHAND` and the handler's mask are as the kernel does them.
+- **When every guest thread blocks it.** xnu then posts a process-directed signal to the task's
+  first thread, appbox's main host thread, where it would stay forever. So the pump thread doesn't
+  block them: it catches such signals for the process, and appbox delivers each to the first guest
+  thread that unblocks it, or hands it to a thread waiting for it in `sigsuspend` (interrupting it
+  with `pthread_kill`). `sigpending` is emulated to include them.
+
+Embedders shouldn't start host threads before building the guest (or should block signals in
+them), or those threads could catch the guest's signals.
 
 ### Guest threads time-share one vCPU
 

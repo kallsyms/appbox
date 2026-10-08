@@ -197,6 +197,9 @@ struct PhysMemAllocatorInner {
     pools: Vec<Vec<u64>>,
     /// HashMap keeping track of allocations and their size.
     allocs: HashMap<u64, usize>,
+    /// Each allocation's host memory and permissions in the VM, by guest address, for mapping it
+    /// into a new VM (see [`PhysMemAllocator::map_into_vm`]).
+    hosts: HashMap<u64, (u64, av::MemPerms)>,
 }
 
 impl PhysMemAllocatorInner {
@@ -342,6 +345,7 @@ impl PhysMemAllocator {
             mem_size,
             pools: vec![],
             allocs: HashMap::new(),
+            hosts: HashMap::new(),
         };
         // Allocates the pools of free chunks.
         let nb_pools = 1 + ba.get_order(mem_size)?;
@@ -394,8 +398,22 @@ impl PhysMemAllocator {
         // Creates a guest mapping that corresponds to the allocation and maps it.
         let mut mapping = PhysMem::with_pma(self.clone(), size)?;
         mapping.map(alloc_addr, perms)?;
+        inner
+            .hosts
+            .insert(alloc_addr, (mapping.get_host_addr() as u64, perms));
 
         Ok(mapping)
+    }
+
+    /// Maps every allocation into the process's VM, which replaced the one they were mapped into
+    /// (see [`crate::vm::VmManager::resume`]).
+    pub fn map_into_vm(&self) -> Result<()> {
+        let inner = self.inner.lock().unwrap();
+        for (&guest_addr, &size) in &inner.allocs {
+            let (host_addr, perms) = inner.hosts[&guest_addr];
+            hv_map(host_addr, guest_addr, size, perms)?;
+        }
+        Ok(())
     }
 
     /// Explicit free of a [`PhysMem`] object allocated through the buddy allocator
@@ -423,6 +441,7 @@ impl PhysMemAllocator {
         // Unmaps the guest mapping.
         mem.mem.unmap()?;
         // Removes our chunk from the HashMap tracking allocations since we want to free it.
+        inner.hosts.remove(&chunk_addr);
         if let Some(mut chunk_size) = inner.allocs.remove(&chunk_addr) {
             let mut order = inner.get_order(chunk_size)?;
             // This loop finds the chunk's buddy, merge them if it's free and reiterates the
@@ -1333,19 +1352,43 @@ fn hv_protect(guest_paddr: u64, size: usize, writable: bool) -> Result<()> {
 }
 
 // Expanded from hv_unsafe_call in applevisor
-fn hv_map_1to1(host_addr: u64, guest_paddr: u64, size: usize) -> Result<()> {
+fn hv_map(host_addr: u64, guest_paddr: u64, size: usize, perms: av::MemPerms) -> Result<()> {
     let ret = unsafe {
         applevisor_sys::hv_vm_map(
             host_addr as _,
             guest_paddr,
             size,
-            Into::<applevisor_sys::hv_memory_flags_t>::into(av::MemPerms::RWX),
+            Into::<applevisor_sys::hv_memory_flags_t>::into(perms),
         )
     };
     match ret {
         x if x == applevisor_sys::hv_error_t::HV_SUCCESS as i32 => Ok(()),
-        code => Err(av::HypervisorError::from(code))?,
+        code => {
+            log::warn!(
+                "hv_vm_map of {host_addr:#x} at {guest_paddr:#x} ({size:#x} bytes) failed: \
+                 {code:#x}; host memory there: {:x?}",
+                {
+                    let mut regions = Vec::new();
+                    let mut addr = host_addr;
+                    while let Some((start, len, info)) = crate::mach::region_info(addr) {
+                        if start >= host_addr + size as u64 {
+                            break;
+                        }
+                        let (inherit, share, prot, tag) =
+                            (info.inheritance, info.share_mode, info.protection, info.user_tag);
+                        regions.push((start, len, inherit, share, prot, tag));
+                        addr = start + len;
+                    }
+                    regions
+                }
+            );
+            Err(av::HypervisorError::from(code))?
+        }
     }
+}
+
+fn hv_map_1to1(host_addr: u64, guest_paddr: u64, size: usize) -> Result<()> {
+    hv_map(host_addr, guest_paddr, size, av::MemPerms::RWX)
 }
 
 impl PageTableManager {
@@ -1538,6 +1581,34 @@ impl PageTableManager {
     /// Maps the chunk of a lazy 1:1 range containing guest physical address `paddr` into the VM.
     /// Returns `false` if `paddr` isn't in a lazy range, or its chunk was already mapped (so the
     /// fault is not ours to handle).
+    /// Maps the 1:1 pages already in the VM (not lazy ones still pending) into the process's
+    /// VM, which replaced it, write-protected as they were.
+    pub fn map_1to1_into_vm(&self) -> Result<()> {
+        for (&paddr, range) in &self.one_to_one {
+            let mut page = 0;
+            while page < range.pages.len() {
+                if range.pages[page] != LazyPage::Mapped {
+                    page += 1;
+                    continue;
+                }
+                let run_start = page;
+                while page < range.pages.len() && range.pages[page] == LazyPage::Mapped {
+                    page += 1;
+                }
+                let run_offset = run_start as u64 * HOST_PAGE_SIZE;
+                hv_map_1to1(
+                    range.host_addr + run_offset,
+                    paddr + run_offset,
+                    (page - run_start) * HOST_PAGE_SIZE as usize,
+                )?;
+            }
+        }
+        for &paddr in &self.write_protected {
+            hv_protect(paddr, HOST_PAGE_SIZE as usize, false)?;
+        }
+        Ok(())
+    }
+
     pub fn fault_in_lazy_1to1(&mut self, paddr: u64) -> Result<bool> {
         let Some((range_paddr, range, page)) = self.lazy_page(paddr) else {
             return Ok(false);
@@ -1690,6 +1761,16 @@ impl PageTableManager {
     /// Removes a 1:1 range from the page tables and the VM. Pages in the range that aren't
     /// mapped, or aren't 1:1 mappings, are skipped.
     pub fn unmap_1to1(&mut self, addr: u64, size: usize) -> Result<()> {
+        self.remove_1to1(addr, size, true)
+    }
+
+    /// Like [`Self::unmap_1to1`], with no VM to unmap it from (e.g. between destroying one and
+    /// putting its memory into another, see [`Self::map_1to1_into_vm`]).
+    pub fn forget_1to1(&mut self, addr: u64, size: usize) -> Result<()> {
+        self.remove_1to1(addr, size, false)
+    }
+
+    fn remove_1to1(&mut self, addr: u64, size: usize, in_vm: bool) -> Result<()> {
         if addr & (HOST_PAGE_SIZE - 1) != 0 {
             return Err(MemoryError::UnalignedAddress(addr))?;
         }
@@ -1719,7 +1800,7 @@ impl PageTableManager {
                 None => true,
             };
             self.write_protected.remove(&paddr);
-            if was_mapped {
+            if was_mapped && in_vm {
                 let ret = unsafe { applevisor_sys::hv_vm_unmap(paddr, HOST_PAGE_SIZE as usize) };
                 if ret != applevisor_sys::hv_error_t::HV_SUCCESS as i32 {
                     Err(av::HypervisorError::from(ret))?;
@@ -2433,6 +2514,15 @@ impl VirtMemAllocator {
         }
     }
 
+    /// See [`PageTableManager::forget_1to1`].
+    pub fn forget_1to1(&mut self, addr: u64, size: usize) -> Result<()> {
+        match addr >> 0x30 {
+            0x0000 => self.lower_table.forget_1to1(addr, size),
+            0xffff => self.upper_table.forget_1to1(addr, size),
+            _ => Err(MemoryError::InvalidAddress(addr))?,
+        }
+    }
+
     /// Whether the guest's TLBs may hold translations since removed or replaced, or its
     /// instruction caches code since rewritten, which must be invalidated before it runs again.
     /// Clears it.
@@ -2558,6 +2648,15 @@ impl VirtMemAllocator {
     pub fn fault_in_lazy_1to1(&mut self, paddr: u64) -> Result<bool> {
         Ok(self.lower_table.fault_in_lazy_1to1(paddr)?
             || self.upper_table.fault_in_lazy_1to1(paddr)?)
+    }
+
+    /// Maps all of guest memory (page tables included) into the process's VM, which replaced
+    /// the one it was in, as it was there.
+    pub fn map_into_vm(&self) -> Result<()> {
+        // Both tables allocate from the same physical memory.
+        self.lower_table.slab.pma.map_into_vm()?;
+        self.lower_table.map_1to1_into_vm()?;
+        self.upper_table.map_1to1_into_vm()
     }
 
     /// Maps a non-privileged virtual address range of size `size`, starting at address `addr` and

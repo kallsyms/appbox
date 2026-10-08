@@ -766,7 +766,7 @@ impl DefaultTrapHandler {
                 Ok(id)
             }
             None => {
-                let id = self.spawn_thread(regs)?;
+                let id = self.spawn_thread(crate::signals::WORKQ_MASK, regs)?;
                 if registration.mach_thread_self_offset != 0 {
                     let port = self.threads.port(id) as u64;
                     let addr = tsd + registration.mach_thread_self_offset as u64;

@@ -9,8 +9,9 @@ use std::process::{Command, Output};
 
 use common::guest;
 
+/// Runs the guest with its threads taking turns on one vCPU.
 fn run(args: &[&Path]) -> Output {
-    run_strace(&[], args)
+    run_strace(&["--time-shared"], args)
 }
 
 fn run_strace(strace_args: &[&str], args: &[&Path]) -> Output {
@@ -114,12 +115,64 @@ fn dispatch() {
     );
 }
 
+const RUNTIME_OUTPUT: &[&str] = &[
+    "counter: ok",
+    "main stack: ok",
+    "jit: 42",
+    "out-of-line memory: ok",
+];
+
+#[test]
+fn what_language_runtimes_need() {
+    let output = run(&[&guest("runtime")]);
+    assert_output(&output, 0, RUNTIME_OUTPUT, &[]);
+}
+
+const FORK_OUTPUT: &[&str] = &[
+    "child saw value=1, its parent: yes",
+    "child exited 7, parent's value=3",
+    "uninherited memory child exited 0, parent's still there: yes",
+    "child of a child exited 5",
+    "exec from child",
+    "exec child exited 0",
+    "vfork child exited 3",
+    "5 children exited with 10 in total",
+    "threaded child exited 0",
+    "threads carried on: yes",
+];
+
+#[test]
+fn fork() {
+    let output = run(&[&guest("fork")]);
+    assert_output(&output, 0, FORK_OUTPUT, &[]);
+}
+
+const SIGNALS_OUTPUT: &[&str] = &[
+    "kill: caught 30, info ok, blocked in handler yes, registers ok",
+    "sigsuspend: reaped 1, SIGCHLD blocked again after: yes",
+    "SA_RESTART read: got x, alarms 1",
+    "plain read: EINTR, alarms 1",
+    "alternate stack: used",
+    "pthread_kill: handled on its thread: yes",
+    "blocked: caught while blocked 0, pending yes, caught once unblocked 30",
+    "SA_RESETHAND: caught 30, then default: yes",
+];
+
+#[test]
+fn signals() {
+    let output = run(&[&guest("signals")]);
+    assert_output(&output, 0, SIGNALS_OUTPUT, &["--- signal 30 (handler"]);
+}
+
 #[test]
 fn exec_applies_close_on_exec() {
     let trace = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cloexec.trace");
     let _ = std::fs::remove_file(&trace);
     // The trace file is the embedder's own close-on-exec descriptor, which must survive.
-    let output = run_strace(&["-o", trace.to_str().unwrap()], &[&guest("cloexec")]);
+    let output = run_strace(
+        &["--time-shared", "-o", trace.to_str().unwrap()],
+        &[&guest("cloexec")],
+    );
     assert_output(
         &output,
         0,
@@ -169,7 +222,7 @@ fn crashing_guests_die_by_their_signal() {
 
 /// Runs the guest with each of its threads on a vCPU of its own.
 fn run_parallel(args: &[&Path]) -> Output {
-    run_strace(&["--parallel"], args)
+    run_strace(&[], args)
 }
 
 #[test]
@@ -206,9 +259,27 @@ fn parallel_dispatch() {
 }
 
 #[test]
+fn parallel_what_language_runtimes_need() {
+    let output = run_parallel(&[&guest("runtime")]);
+    assert_output(&output, 0, RUNTIME_OUTPUT, &[]);
+}
+
+#[test]
+fn parallel_fork() {
+    let output = run_parallel(&[&guest("fork")]);
+    assert_output(&output, 0, FORK_OUTPUT, &[]);
+}
+
+#[test]
+fn parallel_signals() {
+    let output = run_parallel(&[&guest("signals")]);
+    assert_output(&output, 0, SIGNALS_OUTPUT, &["--- signal 30 (handler"]);
+}
+
+#[test]
 fn parallel_threads_run_at_once() {
     // Without preemption: the worker can only run while main spins on another vCPU.
-    let output = run_strace(&["--parallel", "--quantum", "0"], &[&guest("preempt")]);
+    let output = run_strace(&["--quantum", "0"], &[&guest("preempt")]);
     assert_output(&output, 0, &["worker ran while main spun: yes"], &[]);
 }
 

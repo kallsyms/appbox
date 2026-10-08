@@ -7,7 +7,8 @@ use std::sync::OnceLock;
 
 use appbox::guest::{
     Decision, ExecRequest, Guest, GuestEnd, GuestFault, Hooks, Outcome, Preemption, Program,
-    Memory, Resume, Returned, RoundRobin, Syscall, ThreadCx, ThreadId, ThreadingModel,
+    Memory, Resume, Returned, RoundRobin, SignalDelivery, Syscall, ThreadCx, ThreadId,
+    ThreadingModel,
 };
 
 #[derive(Clone, Copy)]
@@ -214,10 +215,10 @@ pub struct Args {
     #[clap(long)]
     pub quantum: Option<u64>,
 
-    /// Run each guest thread on a vCPU of its own, all at once, rather than taking turns on one
-    /// (see appbox::threading). Guests this spawns do the same.
+    /// Have guest threads take turns on one vCPU, rather than each running on a vCPU of its own,
+    /// all at once (see appbox::threading). Guests this spawns do the same.
     #[clap(long)]
-    pub parallel: bool,
+    pub time_shared: bool,
 
     /// Target executable
     #[clap(required = true)]
@@ -298,6 +299,14 @@ impl Hooks for Strace {
         Ok(Resume::End(fault.crash()))
     }
 
+    fn signal(&mut self, t: &mut ThreadCx, delivery: &SignalDelivery) -> Result<()> {
+        let thread = t.thread();
+        self.line(format_args!(
+            "[{thread}] --- signal {} (handler {:#x}) ---",
+            delivery.signal, delivery.handler
+        ))
+    }
+
     fn exec(&mut self, _t: &mut ThreadCx, request: &ExecRequest) -> Result<()> {
         self.line(format_args!("exec {:?} {:?}", request.path, request.argv))
     }
@@ -332,14 +341,14 @@ fn main() -> Result<()> {
         None => Box::new(std::io::stderr()),
     };
 
-    let threading = if args.parallel {
-        ThreadingModel::Parallel
-    } else {
+    let threading = if args.time_shared {
         ThreadingModel::TimeShared
+    } else {
+        ThreadingModel::Parallel
     };
     let mut guest = Guest::builder(program).threading(threading);
     // Parallel threads don't take turns.
-    if let Some(quantum) = args.quantum.filter(|_| !args.parallel) {
+    if let Some(quantum) = args.quantum.filter(|_| args.time_shared) {
         let quantum = (quantum > 0).then(|| std::time::Duration::from_micros(quantum));
         guest = guest.scheduler(RoundRobin::new(quantum));
     }
