@@ -67,8 +67,17 @@ impl Caches {
         vcpu.set_vtimer_mask(true)?;
         vcpu.set_reg(av::Reg::PC, addr)?;
         vcpu.set_reg(av::Reg::CPSR, 0x3c5)?;
-        vcpu.run()?;
-        let exit = vcpu.get_exit_info();
+        // Another thread can kick the vCPU out (hv_vcpus_exit, e.g. to stop it or for a signal)
+        // partway through: the routine carries on from where it was.
+        let mut kicked = false;
+        let exit = loop {
+            vcpu.run()?;
+            let exit = vcpu.get_exit_info();
+            if exit.reason != av::ExitReason::CANCELED {
+                break exit;
+            }
+            kicked = true;
+        };
         let finished = exit.reason == av::ExitReason::EXCEPTION
             && exit.exception.syndrome >> 26 == 0b010110;
         vcpu.set_reg(av::Reg::PC, pc)?;
@@ -79,6 +88,11 @@ impl Caches {
             return Err(Error::Exception(ExceptionError::UnimplementedException(
                 exit.exception.syndrome,
             )));
+        }
+        // The kick was for the guest: kicking a vCPU that isn't running has its next run exit at
+        // once, as if kicked then.
+        if kicked {
+            av::Vcpu::stop(&[vcpu.get_instance()])?;
         }
         Ok(())
     }
