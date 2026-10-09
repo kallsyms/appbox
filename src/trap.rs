@@ -600,6 +600,15 @@ impl DefaultTrapHandler {
         (size + (PAGE_ALIGN - 1)) & !(PAGE_ALIGN - 1)
     }
 
+    /// Reserves the pool for the guest's mappings as the process starts (see
+    /// [`crate::guest::prepare`]), before anything else (e.g. a replay's recording, loaded
+    /// first) can take its place.
+    pub(crate) fn reserve_fixed_map_pool_at_start() {
+        if let Err(e) = Self::ensure_fixed_map_pool() {
+            warn!("{e:#}");
+        }
+    }
+
     fn ensure_fixed_map_pool() -> Result<()> {
         let reservation = FIXED_MAP_POOL.get_or_init(|| {
             let mut addr = FIXED_MAP_BASE;

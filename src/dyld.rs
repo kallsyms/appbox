@@ -241,23 +241,39 @@ unsafe fn rebase_page(page: u64, info: PendingPage) {
 /// above appbox's pool for the guest's mappings (`trap::FIXED_MAP_BASE`).
 const CACHE_ADDRESS: u64 = 0x90_0000_0000;
 
-/// Reserves `size` bytes for the guest's shared cache, at [`CACHE_ADDRESS`] if it's free, or
-/// wherever there's room.
+/// How much is held at [`CACHE_ADDRESS`] for the guest's shared cache (see [`hold_cache_address`]):
+/// up to where the kernel's memory for the guest goes (`mach::KERNEL_MEMORY_BASE`).
+const CACHE_HOLD_SIZE: u64 = 0x10_0000_0000;
+
+/// Holds [`CACHE_ADDRESS`] for the guest's shared cache as the process starts (see
+/// [`crate::guest::prepare`]), before anything else (e.g. a replay's recording, loaded first) can
+/// take it.
+pub(crate) fn hold_cache_address() {
+    let mut addr = CACHE_ADDRESS;
+    let kr = unsafe {
+        crate::mach::mach_vm_allocate(
+            nix::libc::mach_task_self(),
+            &mut addr,
+            CACHE_HOLD_SIZE,
+            crate::mach::VM_FLAGS_FIXED | ((crate::layout::PLACEHOLDER_TAG as i32) << 24),
+        )
+    };
+    if kr != crate::mach::KERN_SUCCESS {
+        warn!("holding {CACHE_ADDRESS:#x} for the shared cache: kern_return_t={kr}");
+    }
+}
+
+/// Reserves `size` bytes for the guest's shared cache, at [`CACHE_ADDRESS`] if it's free (or only
+/// held for it), or wherever there's room.
 fn reserve_cache(size: u64) -> Result<MemoryMap> {
     let options = [MapOption::MapReadable, MapOption::MapWritable];
     // MAP_FIXED would replace whatever's there, so check it's free first (and before anything
     // else could take it: appbox maps the guest's cache before it runs).
-    let mut probe = CACHE_ADDRESS;
-    let task = unsafe { nix::libc::mach_task_self() };
-    let kr = unsafe {
-        crate::mach::mach_vm_allocate(task, &mut probe, size, crate::mach::VM_FLAGS_FIXED)
-    };
-    if kr == crate::mach::KERN_SUCCESS {
-        unsafe { crate::mach::mach_vm_deallocate(task, probe, size) };
+    if crate::layout::free_for_guest(CACHE_ADDRESS, size) {
         let fixed = [&options[..], &[MapOption::MapAddr(CACHE_ADDRESS as *const u8)]].concat();
         return Ok(MemoryMap::new(size as usize, &fixed)?);
     }
-    warn!("{CACHE_ADDRESS:#x} isn't free for the shared cache (kern_return_t={kr})");
+    warn!("{CACHE_ADDRESS:#x} isn't free for the shared cache");
     Ok(MemoryMap::new(size as usize, &options)?)
 }
 

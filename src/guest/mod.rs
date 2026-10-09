@@ -72,6 +72,8 @@ impl Program {
 pub fn prepare() -> Result<Option<Program>> {
     crate::respawn::respawn()?;
     crate::mach::reserve_kernel_memory_region();
+    crate::trap::DefaultTrapHandler::reserve_fixed_map_pool_at_start();
+    crate::dyld::hold_cache_address();
     crate::layout::reserve_low_at_start();
     crate::layout::place_guest_malloc_at_start();
     Ok(crate::respawn::spawned_guest()?.map(|request| Program {
