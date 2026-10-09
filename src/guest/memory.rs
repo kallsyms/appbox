@@ -9,7 +9,27 @@ use crate::hyperpom::memory::VirtMemAllocator;
 /// touch it while this is held.
 pub struct Memory<'a>(pub(super) MutexGuard<'a, VirtMemAllocator>);
 
+/// How much of a thread's stack [`Memory::stack_digest`] digests.
+const STACK_DIGESTED: usize = 0x200;
+
+/// The digest (FNV-1a) of the [`STACK_DIGESTED`] bytes of guest memory from `sp`, if they're
+/// mapped.
+pub(crate) fn stack_digest(vma: &VirtMemAllocator, sp: u64) -> Option<u64> {
+    let mut stack = [0u8; STACK_DIGESTED];
+    vma.read(sp, &mut stack).ok()?;
+    Some(stack.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
+        (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
+    }))
+}
+
 impl Memory<'_> {
+    /// A digest of the stack from `sp` (the top of a thread's stack, which only it changes), for
+    /// telling apart points in a thread's execution whose registers are the same (see
+    /// [`super::Target::stack_digest`]), if it's mapped.
+    pub fn stack_digest(&self, sp: u64) -> Option<u64> {
+        stack_digest(&self.0, sp)
+    }
+
     /// Fills `buf` from guest address `addr`.
     pub fn read(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         self.0.read(addr, buf)?;

@@ -353,8 +353,12 @@ pub struct Target {
     /// [`ThreadCx::guest_instructions`] there, or more (the count only ever overestimates).
     pub instructions: u64,
     /// The thread's registers there. A loop whose registers are the same from one iteration to
-    /// the next makes each iteration the same point.
+    /// the next makes each iteration the same point, unless `stack_digest` tells them apart.
     pub registers: Registers,
+    /// The thread's stack's digest there (see [`Memory::stack_digest`]), if known: e.g. a loop
+    /// calling a function with the same arguments each time is at its entry with the same
+    /// registers every time, but its caller's frame on the stack has moved on.
+    pub stack_digest: Option<u64>,
     /// Find it with breakpoints alone, without timing the guest to get close first: slower, but
     /// it can't overshoot (see [`Scheduler::missed`]).
     pub careful: bool,
@@ -372,6 +376,7 @@ impl Target {
         Self {
             instructions,
             registers,
+            stack_digest: None,
             careful: false,
             max_instructions_per_ns: MAX_INSTRUCTIONS_PER_NS,
         }

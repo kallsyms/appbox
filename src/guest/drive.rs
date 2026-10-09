@@ -370,7 +370,13 @@ impl<'a> Driver<'a> {
                 match self.vm.run()? {
                     VmRunResult::Breakpoint => {
                         let registers = Registers::save(&self.vm.vcpu)?;
-                        if target.is_at(&registers) {
+                        let same_stack = || {
+                            target.stack_digest.is_none_or(|digest| {
+                                super::memory::stack_digest(&self.vm.vma(), registers.sp)
+                                    == Some(digest)
+                            })
+                        };
+                        if target.is_at(&registers) && same_stack() {
                             return Ok(Landing::Reached);
                         }
                         if self.hooks_breakpoint_at(registers.pc) {
