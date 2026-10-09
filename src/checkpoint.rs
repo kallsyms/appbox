@@ -72,6 +72,32 @@ enum Undo {
     },
 }
 
+/// Whether `undo` has the guest mapping memory covering `from..to`.
+fn created_in(undo: &[Undo], from: u64, to: u64) -> bool {
+    undo.iter().any(|undo| {
+        matches!(*undo, Undo::Created { addr, size } if addr <= from && to <= addr + size)
+    })
+}
+
+/// Drops from `undo` memory going away that it has being mapped before: undoing in reverse, the
+/// mapping's undone after the removal, so whatever the removal put back is unmapped again.
+fn drop_removals_of_created(undo: &mut Vec<Undo>) {
+    let mut created = Vec::new();
+    undo.retain(|undo| match *undo {
+        Undo::Created { addr, size } => {
+            created.push((addr, addr + size));
+            true
+        }
+        Undo::Removed {
+            addr, ref contents, ..
+        } => {
+            let to = addr + contents.len() as u64;
+            !created.iter().any(|&(start, end)| start <= addr && to <= end)
+        }
+        _ => true,
+    });
+}
+
 /// A checkpoint, and what to undo to get back to it from the next (or now).
 pub(crate) struct HandlerInterval {
     id: u64,
@@ -159,7 +185,9 @@ impl DefaultTrapHandler {
         // The previous interval now runs on to the next checkpoint. Without one, there's nothing
         // to undo back to.
         if index > 0 {
-            self.checkpoints[index - 1].undo.extend(interval.undo);
+            let undo = &mut self.checkpoints[index - 1].undo;
+            undo.extend(interval.undo);
+            drop_removals_of_created(undo);
         }
         vm.discard_memory_checkpoint(checkpoint.memory)
     }
@@ -285,6 +313,16 @@ impl DefaultTrapHandler {
             }
         }
         for (from, to) in runs {
+            // Mapped since the checkpoint, so restoring it unmaps it anyway (see
+            // drop_removals_of_created): e.g. buffers a GUI app maps, fills and frees over and
+            // over, which would otherwise be kept for as long as the checkpoint.
+            let created_since = self
+                .checkpoints
+                .last()
+                .is_some_and(|interval| created_in(&interval.undo, from, to));
+            if created_since {
+                continue;
+            }
             let mut contents = vec![0u8; (to - from) as usize];
             // Page by page: some may not be readable on the host (e.g. guard pages).
             for (i, chunk) in contents.chunks_mut(page as usize).enumerate() {

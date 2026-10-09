@@ -2576,10 +2576,11 @@ const BRK: [u8; 4] = 0xd420_0000u32.to_le_bytes();
 pub struct MemoryCheckpoint(u64);
 
 /// The guest memory written since a checkpoint (and before the next), as it was at the
-/// checkpoint, by host page.
+/// checkpoint, by host page: `None` for a page that was all zeros (e.g. memory freshly mapped,
+/// as most a replay writes is), which needn't take a page of its own.
 struct MemoryInterval {
     checkpoint: MemoryCheckpoint,
-    undo: BTreeMap<u64, Box<[u8]>>,
+    undo: BTreeMap<u64, Option<Box<[u8]>>>,
 }
 
 impl VirtMemAllocator {
@@ -2634,8 +2635,9 @@ impl VirtMemAllocator {
         interval.undo.entry(host_page).or_insert_with(|| {
             // SAFETY: 1:1 mapped host memory (or its shadow), which the guest isn't running to
             // change.
-            unsafe { std::slice::from_raw_parts(view as *const u8, HOST_PAGE_SIZE as usize) }
-                .into()
+            let contents =
+                unsafe { std::slice::from_raw_parts(view as *const u8, HOST_PAGE_SIZE as usize) };
+            contents.iter().any(|&byte| byte != 0).then(|| contents.into())
         });
     }
 
@@ -2697,11 +2699,14 @@ impl VirtMemAllocator {
                 // SAFETY: 1:1 mapped host memory (or its shadow), which the guest isn't running
                 // to change.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        contents.as_ptr(),
-                        view as *mut u8,
-                        HOST_PAGE_SIZE as usize,
-                    )
+                    match contents {
+                        Some(contents) => std::ptr::copy_nonoverlapping(
+                            contents.as_ptr(),
+                            view as *mut u8,
+                            HOST_PAGE_SIZE as usize,
+                        ),
+                        None => std::ptr::write_bytes(view as *mut u8, 0, HOST_PAGE_SIZE as usize),
+                    }
                 };
             }
         }
@@ -2741,8 +2746,10 @@ impl VirtMemAllocator {
     pub fn checkpointed_bytes(&self) -> usize {
         self.memory_intervals
             .iter()
-            .map(|interval| interval.undo.len() * HOST_PAGE_SIZE as usize)
-            .sum()
+            .flat_map(|interval| interval.undo.values())
+            .filter(|contents| contents.is_some())
+            .count()
+            * HOST_PAGE_SIZE as usize
     }
 
     /// Modifies different system registers to:
