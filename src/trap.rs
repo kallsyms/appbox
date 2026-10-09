@@ -1986,6 +1986,10 @@ pub fn explore_pointers(vma: &VirtMemAllocator, entry_points: &[u64]) -> HashSet
     explore_pointers_to(vma, entry_points, 3)
 }
 
+/// The most a syscall's specification can say it writes that's believable: more is an argument
+/// that isn't what the specification took it for.
+const MAX_SYSCALL_WRITE: u64 = 1 << 30;
+
 /// The guest pages a syscall `num` with `args` may write (that the host writes, so the VM doesn't
 /// see), at 4 KiB granularity: exactly what its specification says it writes, if
 /// [`crate::syscall_writes`] knows it, or what its arguments point to, and what pointers found
@@ -2008,12 +2012,24 @@ pub fn pages_syscall_may_write(
     let mut readable = PageMap::default();
     let mut pages = HashSet::new();
     for (addr, len) in ranges {
+        if len > MAX_SYSCALL_WRITE {
+            debug!(
+                "{} writing {len:#x} bytes at {addr:#x}? Not snapshotting that",
+                syscalls::syscall_name(num).unwrap_or("<unknown>")
+            );
+            continue;
+        }
+        // Up to the top of the address space at most (e.g. dyld's shared_region_check_np(-1)).
+        let end = addr.saturating_add(len);
         let mut page = addr & !(PAGE - 1);
-        while page < addr.saturating_add(len) {
+        while page < end {
             if readable_page(vma, page, &mut readable) {
                 pages.insert(page);
             }
-            page += PAGE;
+            let Some(next) = page.checked_add(PAGE) else {
+                break;
+            };
+            page = next;
         }
     }
     pages

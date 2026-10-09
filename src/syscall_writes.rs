@@ -45,6 +45,50 @@ const PTHREAD_OBJECT: u64 = 0x40;
 const MACH_ARM_TRAP_ABSTIME: u64 = -3i64 as u64;
 const MACH_ARM_TRAP_CONTTIME: u64 = -4i64 as u64;
 
+/// ioctl requests' copy-out flag and size (sys/ioccom.h).
+const IOC_OUT: u64 = 0x4000_0000;
+const IOCPARM_MASK: u64 = 0x1fff;
+/// iopolicysys' get command, and what it fills in (`struct _iopol_param_t`).
+const IOPOL_CMD_GET: u64 = 1;
+const IOPOL_PARAM: u64 = 12;
+/// The most of a `struct kpersona_info` (and of the IDs) persona() writes, generously.
+const PERSONA_INFO: u64 = 0x400;
+const PERSONA_IDS: u64 = 128;
+const UID_T: u64 = 4;
+const MAXPATHLEN: u64 = 1024;
+/// `struct flock`, and `fstore_t`, `struct log2phys` and `fsignatures_t`, generously.
+const FLOCK: u64 = 24;
+const FSTORE: u64 = 32;
+const LOG2PHYS: u64 = 24;
+const FSIGNATURES: u64 = 40;
+
+/// What `fcntl` command `cmd` with argument `arg` writes (sys/fcntl.h), if known.
+fn fcntl_writes(cmd: u32, arg: u64) -> Option<Vec<(u64, u64)>> {
+    let len = match cmd {
+        // F_GETLK, F_GETLKPID, F_OFD_GETLK, F_OFD_GETLKPID
+        7 | 66 | 92 | 94 => FLOCK,
+        // F_PREALLOCATE: how much it allocated.
+        42 => FSTORE,
+        // F_LOG2PHYS, F_LOG2PHYS_EXT
+        49 | 65 => LOG2PHYS,
+        // F_GETPATH, F_GETPATH_NOFIRMLINK
+        50 | 102 => MAXPATHLEN,
+        // F_ADDFILESIGS_RETURN: where the signature ends.
+        97 => FSIGNATURES,
+        // Commands taking and returning integers, or only reading what arg points to:
+        // F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, F_GETOWN, F_SETOWN, F_SETLK, F_SETLKW,
+        // F_FLUSH_DATA, F_CHKCLEAN, F_SETSIZE, F_RDADVISE, F_RDAHEAD, F_NOCACHE, F_FULLFSYNC,
+        // F_FREEZE_FS, F_THAW_FS, F_GLOBAL_NOCACHE, F_ADDSIGS, F_ADDFILESIGS, F_NODIRECT,
+        // F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS, F_DUPFD_CLOEXEC, F_SETBACKINGSTORE,
+        // F_SETNOSIGPIPE, F_GETNOSIGPIPE, F_SINGLE_WRITER, F_GETPROTECTIONLEVEL, F_BARRIERFSYNC,
+        // F_PUNCHHOLE, F_TRIM_ACTIVE_FILE, F_SPECULATIVE_READ
+        0..=6 | 8 | 9 | 40 | 41 | 43..=45 | 48 | 51 | 53..=55 | 59 | 61..=64 | 67 | 70 | 73 | 74
+        | 76 | 77 | 85 | 99..=101 => return Some(vec![]),
+        _ => return None,
+    };
+    Some(if arg == 0 { vec![] } else { vec![(arg, len)] })
+}
+
 /// `madvise` advice that zeroes the range (sys/mman.h).
 const MADV_ZERO: u64 = 11;
 
@@ -175,6 +219,33 @@ pub(crate) fn syscall_writes(
         // sysctl(name, namelen, oldp, oldlenp, newp, newlen),
         // sysctlbyname(name, namelen, oldp, oldlenp, newp, newlen)
         SYS_sysctl | SYS_sysctlbyname => vec![(a(2), size_at(a(3))), (a(3), SIZE_T)],
+        // fcntl(fd, cmd, arg): what it writes depends on the command.
+        SYS_fcntl | SYS_fcntl_nocancel => return fcntl_writes(a(1) as u32, a(2)),
+        // ioctl(fd, request, arg): requests say how much they copy out.
+        SYS_ioctl if a(1) & IOC_OUT != 0 => vec![(a(2), (a(1) >> 16) & IOCPARM_MASK)],
+        SYS_ioctl => vec![],
+        // csrctl(op, useraddr, usersize)
+        SYS_csrctl => vec![(a(1), a(2))],
+        // iopolicysys(cmd, arg): IOPOL_CMD_GET fills in the struct _iopol_param_t at arg.
+        SYS_iopolicysys if a(0) == IOPOL_CMD_GET => vec![(a(1), IOPOL_PARAM)],
+        SYS_iopolicysys => vec![],
+        // persona(operation, flags, info, id, idlen, path)
+        SYS_persona => vec![
+            (a(2), PERSONA_INFO),
+            (a(3), (size_at(a(4)) & 0xffff_ffff).min(PERSONA_IDS) * UID_T),
+            (a(4), SIZE_T),
+            (a(5), MAXPATHLEN),
+        ],
+        // shared_region_check_np(start_address)
+        SYS_shared_region_check_np => vec![(a(0), ADDRESS)],
+        // getaudit_addr(auditinfo_addr, length)
+        SYS_getaudit_addr => vec![(a(0), a(1))],
+        // gettid(uidp, gidp)
+        SYS_gettid => vec![(a(0), UID_T), (a(1), UID_T)],
+        // Their results are only what they return.
+        SYS_dup | SYS_thread_selfid | SYS_socket | SYS_connect | SYS___disable_threadsignal => {
+            vec![]
+        }
         // getfsstat64(buf, bufsize, flags), getfsstat(buf, bufsize, flags),
         // fsgetpath(buf, bufsize, fsid, objid), fsgetpath_ext(buf, bufsize, fsid, objid, options)
         SYS_getfsstat64 | SYS_getfsstat | SYS_fsgetpath | SYS_fsgetpath_ext => {
