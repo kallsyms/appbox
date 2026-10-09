@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::hyperpom::error::*;
@@ -1283,6 +1284,74 @@ pub struct PageTableManager {
 /// read it, or run it (it may be a copy of code), but not write to it, as it's a copy.
 const SHADOW_PERMS: av::MemPerms = av::MemPerms::RX;
 
+/// Copies the host page at `host` into its shadow at `shadow`, if it changed. Returns whether it
+/// did.
+///
+/// # Safety
+///
+/// Both must be mapped for a whole page.
+unsafe fn refresh_page(host: u64, shadow: u64) -> bool {
+    let (host, shadow) = unsafe {
+        (
+            std::slice::from_raw_parts(host as *const u8, HOST_PAGE_SIZE as usize),
+            std::slice::from_raw_parts_mut(shadow as *mut u8, HOST_PAGE_SIZE as usize),
+        )
+    };
+    if host == shadow {
+        return false;
+    }
+    shadow.copy_from_slice(host);
+    true
+}
+
+/// Syncs the host page at `host` and its synced shadow at `shadow` (see
+/// [`PageTableManager::map_1to1_synced`]), both ways, by words: those the guest changed since
+/// `base` (what they last agreed on) are written to the host page, and those the host's changed
+/// (only) to the shadow. Then `base` is what they agree on now. Returns whether the shadow
+/// changed.
+///
+/// Another task may be writing the host page meanwhile: words are read and written whole, as
+/// atomics would be, and what it writes after it's read is synced next time.
+///
+/// # Safety
+///
+/// All three must be mapped for a whole page, and the guest not running on the shadow.
+unsafe fn sync_page(host: u64, shadow: u64, base: u64) -> bool {
+    const WORDS: usize = HOST_PAGE_SIZE as usize / 8;
+    let (host, shadow, base) = unsafe {
+        (
+            std::slice::from_raw_parts(host as *const AtomicU64, WORDS),
+            std::slice::from_raw_parts_mut(shadow as *mut u64, WORDS),
+            std::slice::from_raw_parts_mut(base as *mut u64, WORDS),
+        )
+    };
+    // Mostly, neither changed.
+    let as_bytes = |words: &[u64]| unsafe {
+        std::slice::from_raw_parts(words.as_ptr() as *const u8, HOST_PAGE_SIZE as usize)
+    };
+    let host_bytes = unsafe {
+        std::slice::from_raw_parts(host.as_ptr() as *const u8, HOST_PAGE_SIZE as usize)
+    };
+    if as_bytes(shadow) == as_bytes(base) && host_bytes == as_bytes(base) {
+        return false;
+    }
+    let mut pulled = false;
+    for ((host, shadow), base) in host.iter().zip(shadow.iter_mut()).zip(base.iter_mut()) {
+        if *shadow != *base {
+            host.store(*shadow, Ordering::Relaxed);
+            *base = *shadow;
+        } else {
+            let now = host.load(Ordering::Relaxed);
+            if now != *base {
+                *shadow = now;
+                *base = now;
+                pulled = true;
+            }
+        }
+    }
+    pulled
+}
+
 /// Granularity at which lazily mapped 1:1 ranges are faulted in.
 const LAZY_ONE_TO_ONE_CHUNK: u64 = 0x10_0000;
 const HOST_PAGE_SIZE: u64 = 0x4000;
@@ -1308,6 +1377,9 @@ struct OneToOne {
     /// Whether [`Self::shadow`] is brought up to date with the host memory before the guest
     /// runs (see [`PageTableManager::refresh_shadows`]).
     refreshed: bool,
+    /// For a synced shadow (see [`PageTableManager::map_1to1_synced`]), what the shadow and the
+    /// host memory last agreed on, to tell which of them changed since.
+    base: Option<u64>,
 }
 
 impl OneToOne {
@@ -1527,6 +1599,7 @@ impl PageTableManager {
                 writable,
                 shadow: None,
                 refreshed: false,
+                base: None,
             },
         );
         Ok(())
@@ -1546,11 +1619,68 @@ impl PageTableManager {
         privileged: bool,
         refreshed: bool,
     ) -> Result<()> {
-        let mut shadow = 0;
+        let shadow = Self::copy_host_memory(addr, size)?;
+        let range = match self.map_shadow(addr, size, perms, privileged, shadow, SHADOW_PERMS) {
+            Ok(range) => range,
+            Err(e) => {
+                Self::free_host_copy(shadow, size);
+                return Err(e);
+            }
+        };
+        range.refreshed = refreshed;
+        self.shadowed |= refreshed;
+        Ok(())
+    }
+
+    /// [`Self::map_1to1`] for writable host memory another task writes to as well (memory shared
+    /// with it), for the guest to see the other task's writes only at known points: the VM's
+    /// pages are a private copy the guest writes to, which [`Self::refresh_shadows`] syncs with
+    /// the host memory, both ways (each keeping what the other changed since they last agreed).
+    /// The guest's page tables still map `addr`, so syscalls get the host memory, which is as the
+    /// guest left it once synced.
+    ///
+    /// Record/replay needs this: written directly, the guest would see the other task's writes
+    /// at any instruction, which nothing reports, and a replay (without the other task) never
+    /// sees them. Synced, they're reported with the syscall they were synced at.
+    pub fn map_1to1_synced(
+        &mut self,
+        addr: u64,
+        size: usize,
+        perms: av::MemPerms,
+        privileged: bool,
+        writable: bool,
+    ) -> Result<()> {
+        let shadow = Self::copy_host_memory(addr, size)?;
+        let base = match Self::copy_host_memory(shadow, size) {
+            Ok(base) => base,
+            Err(e) => {
+                Self::free_host_copy(shadow, size);
+                return Err(e);
+            }
+        };
+        let shadow_perms = if writable { av::MemPerms::RWX } else { SHADOW_PERMS };
+        let range = match self.map_shadow(addr, size, perms, privileged, shadow, shadow_perms) {
+            Ok(range) => range,
+            Err(e) => {
+                Self::free_host_copy(shadow, size);
+                Self::free_host_copy(base, size);
+                return Err(e);
+            }
+        };
+        range.writable = writable;
+        range.refreshed = true;
+        range.base = Some(base);
+        self.shadowed = true;
+        Ok(())
+    }
+
+    /// A private copy of the host memory at `addr..addr + size`.
+    fn copy_host_memory(addr: u64, size: usize) -> Result<u64> {
+        let mut copy = 0;
         let kr = unsafe {
             crate::mach::mach_vm_allocate(
                 nix::libc::mach_task_self(),
-                &mut shadow,
+                &mut copy,
                 size as u64,
                 1, // VM_FLAGS_ANYWHERE
             )
@@ -1558,21 +1688,29 @@ impl PageTableManager {
         if kr != crate::mach::KERN_SUCCESS {
             return Err(MemoryError::OutOfMemory)?;
         }
-        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, shadow as *mut u8, size) };
-        let mapped = (|| -> Result<u64> {
-            self.retire_1to1(addr, size as u64)?;
-            let guest_paddr = self.map_1to1_tables(addr, size, perms, privileged)?;
-            hv_map(shadow, guest_paddr, size, SHADOW_PERMS)?;
-            Ok(guest_paddr)
-        })();
-        let guest_paddr = match mapped {
-            Ok(guest_paddr) => guest_paddr,
-            Err(e) => {
-                let task = unsafe { nix::libc::mach_task_self() };
-                unsafe { crate::mach::mach_vm_deallocate(task, shadow, size as u64) };
-                return Err(e);
-            }
-        };
+        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, copy as *mut u8, size) };
+        Ok(copy)
+    }
+
+    fn free_host_copy(copy: u64, size: usize) {
+        let task = unsafe { nix::libc::mach_task_self() };
+        unsafe { crate::mach::mach_vm_deallocate(task, copy, size as u64) };
+    }
+
+    /// Maps `addr..addr + size` 1:1 in the page tables, with `shadow` backing it in the VM.
+    /// Returns its range, read-only and not refreshed until the caller says otherwise.
+    fn map_shadow(
+        &mut self,
+        addr: u64,
+        size: usize,
+        perms: av::MemPerms,
+        privileged: bool,
+        shadow: u64,
+        shadow_perms: av::MemPerms,
+    ) -> Result<&mut OneToOne> {
+        self.retire_1to1(addr, size as u64)?;
+        let guest_paddr = self.map_1to1_tables(addr, size, perms, privileged)?;
+        hv_map(shadow, guest_paddr, size, shadow_perms)?;
         self.one_to_one.insert(
             guest_paddr,
             OneToOne {
@@ -1580,12 +1718,12 @@ impl PageTableManager {
                 pages: vec![LazyPage::Mapped; size.div_ceil(HOST_PAGE_SIZE as usize)],
                 writable: false,
                 shadow: Some(shadow),
-                refreshed,
+                refreshed: false,
+                base: None,
             },
         );
-        self.shadowed |= refreshed;
         self.any_shadows = true;
-        Ok(())
+        Ok(self.one_to_one.get_mut(&guest_paddr).expect("just inserted"))
     }
 
     /// Where the guest's view of 1:1 memory at guest virtual address `addr` is on the host: its
@@ -1603,8 +1741,9 @@ impl PageTableManager {
     }
 
     /// Copies the host memory of every shadowed 1:1 range (see [`Self::map_1to1_shadowed`]) into
-    /// its shadow, so the guest sees what's changed there since. Returns the host pages that
-    /// changed, as (address, size).
+    /// its shadow, so the guest sees what's changed there since, and syncs synced ones (see
+    /// [`Self::map_1to1_synced`]) both ways. Returns the host pages whose changes the guest now
+    /// sees, as (address, size).
     pub fn refresh_shadows(&mut self) -> Vec<(u64, u64)> {
         let mut changed = Vec::new();
         if !self.shadowed {
@@ -1619,23 +1758,17 @@ impl PageTableManager {
                     continue;
                 }
                 let offset = page as u64 * HOST_PAGE_SIZE;
-                // SAFETY: both are mapped for the whole page: the host memory the range is of,
-                // and its shadow.
-                let (host, copy) = unsafe {
-                    (
-                        std::slice::from_raw_parts(
-                            (range.host_addr + offset) as *const u8,
-                            HOST_PAGE_SIZE as usize,
-                        ),
-                        std::slice::from_raw_parts_mut(
-                            (shadow + offset) as *mut u8,
-                            HOST_PAGE_SIZE as usize,
-                        ),
-                    )
+                let host = range.host_addr + offset;
+                // SAFETY: all are mapped for the whole page: the host memory the range is of,
+                // its shadow, and its base.
+                let pulled = unsafe {
+                    match range.base {
+                        Some(base) => sync_page(host, shadow + offset, base + offset),
+                        None => refresh_page(host, shadow + offset),
+                    }
                 };
-                if host != copy {
-                    copy.copy_from_slice(host);
-                    changed.push((range.host_addr + offset, HOST_PAGE_SIZE));
+                if pulled {
+                    changed.push((host, HOST_PAGE_SIZE));
                 }
             }
         }
@@ -1685,6 +1818,7 @@ impl PageTableManager {
                 writable: true,
                 shadow: None,
                 refreshed: false,
+                base: None,
             },
         );
         Ok(())
@@ -1753,10 +1887,8 @@ impl PageTableManager {
                 continue;
             }
             let mut size = range.pages.len() as u64 * HOST_PAGE_SIZE;
-            if let Some(shadow) = range.shadow {
-                unsafe {
-                    crate::mach::mach_vm_deallocate(nix::libc::mach_task_self(), shadow, size)
-                };
+            for copy in [range.shadow, range.base].into_iter().flatten() {
+                Self::free_host_copy(copy, size as usize);
             }
             self.one_to_one.remove(&start);
             if let Some((&before, &before_size)) = self.free_one_to_one.range(..start).next_back() {
@@ -2903,6 +3035,19 @@ impl VirtMemAllocator {
             0xffff => self
                 .upper_table
                 .map_1to1_shadowed(addr, size, av::MemPerms::RWX, false, refreshed),
+            _ => Err(MemoryError::InvalidAddress(addr))?,
+        }
+    }
+
+    /// [`PageTableManager::map_1to1_synced`], at `addr`.
+    pub fn map_1to1_synced(&mut self, addr: u64, size: usize, writable: bool) -> Result<()> {
+        match addr >> 0x30 {
+            0x0000 => self
+                .lower_table
+                .map_1to1_synced(addr, size, av::MemPerms::RWX, false, writable),
+            0xffff => self
+                .upper_table
+                .map_1to1_synced(addr, size, av::MemPerms::RWX, false, writable),
             _ => Err(MemoryError::InvalidAddress(addr))?,
         }
     }

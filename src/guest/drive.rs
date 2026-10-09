@@ -661,6 +661,15 @@ impl<'a> Driver<'a> {
             Decision::Resumed => Outcome::Resumed,
             Decision::End(end) => Outcome::Ended(end),
         };
+        // What other tasks wrote to memory shared with them while it ran (e.g. before replying
+        // to a message it sent), as it does on the way in (see `DefaultTrapHandler::syscall`).
+        if crate::vm::reporting_host_mappings() {
+            let changed = self.vm.vma().refresh_shadows();
+            let mut handler = self.thread.handler();
+            for (addr, len) in changed {
+                handler.note_guest_write(addr, len);
+            }
+        }
         let (_, restored) =
             self.hooks((), |hooks, t| hooks.syscall_done(t, &call, &outcome))?;
         if restored {

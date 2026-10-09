@@ -1231,7 +1231,8 @@ impl DefaultTrapHandler {
         crate::dyld::rebase_pending_args(&ctx.args);
         // Reporting what the guest sees, shadowed host memory is refreshed here rather than as
         // the guest runs, and what changed reported with this syscall: the guest sees it when the
-        // syscall returns, which is when a replay puts it back.
+        // syscall returns, which is when a replay puts it back. Synced memory also gets what the
+        // guest wrote to it, for the syscall to see (and is synced again as it returns).
         if crate::vm::reporting_host_mappings() {
             for (addr, len) in vma.refresh_shadows() {
                 self.note_guest_write(addr, len);
@@ -1730,7 +1731,7 @@ impl DefaultTrapHandler {
                                             &info,
                                         )
                                     });
-                                crate::vm::note_host_mapping(mapped_address, req.size);
+                                crate::vm::note_host_mapping_seen(vma, mapped_address, req.size);
                                 // Left out of the VM, as memory the guest can't touch.
                                 if let Err(e) = mapped {
                                     debug!(

@@ -379,6 +379,29 @@ pub(crate) fn region_info(addr: u64) -> Option<(u64, u64, RegionInfo)> {
     (kr == KERN_SUCCESS).then_some((start, size, info))
 }
 
+/// Whether host memory other than `addr..addr + size` (within one region) maps the same part of
+/// the same VM object, e.g. the other side of a `mach_vm_remap` that didn't copy: memory this
+/// task can write to through two addresses. (Different parts of one object, e.g. two windows on a
+/// daemon's shared memory, aren't the same memory.) Walks every region, so it's slow.
+pub(crate) fn aliased_elsewhere(addr: u64, size: u64) -> bool {
+    let Some((region_start, _, info)) = region_info(addr) else {
+        return false;
+    };
+    let object_id = info.object_id_full;
+    let offset = info.offset + addr.saturating_sub(region_start);
+    let (offset_end, end) = (offset + size, addr + size);
+    let mut at = 0;
+    while let Some((start, len, other)) = region_info(at) {
+        let elsewhere = start + len <= addr || start >= end;
+        let overlaps = other.offset < offset_end && offset < other.offset + len;
+        if elsewhere && other.is_submap == 0 && { other.object_id_full } == object_id && overlaps {
+            return true;
+        }
+        at = start + len;
+    }
+    false
+}
+
 /// The parts of the host range `addr..addr + size` with no memory mapped.
 pub(crate) fn unmapped_ranges(addr: u64, size: u64) -> Vec<(u64, u64)> {
     let end = addr + size;

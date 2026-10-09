@@ -125,6 +125,23 @@ pub(crate) fn note_host_mapping(addr: u64, size: u64) {
     lock(&HOST_MAPPINGS).push((addr, contents));
 }
 
+/// [`note_host_mapping`] for host memory `vma` maps already, with what the guest sees there:
+/// for a copy (see [`map_host_region`]), the copy, which another task may have written to the
+/// host memory since it was made (e.g. a daemon still filling in what it just mapped).
+pub(crate) fn note_host_mapping_seen(vma: &VirtMemAllocator, addr: u64, size: u64) {
+    if !reporting_host_mappings() {
+        return;
+    }
+    let mut contents = vec![0; size as usize];
+    for (i, page) in contents.chunks_mut(HOST_PAGE_SIZE as usize).enumerate() {
+        let page_addr = addr + i as u64 * HOST_PAGE_SIZE;
+        if vma.read(page_addr, page).is_err() {
+            crate::mach::read_host(page_addr, page);
+        }
+    }
+    lock(&HOST_MAPPINGS).push((addr, contents));
+}
+
 /// Whether [`note_host_mapping`] is collecting what it's told.
 pub(crate) fn reporting_host_mappings() -> bool {
     REPORTING_HOST_MAPPINGS.load(Ordering::Relaxed)
@@ -161,6 +178,12 @@ const ESR_FSC_MASK: u64 = 0x3f;
 /// A translation fault, at any level.
 const ESR_FSC_TRANSLATION: u64 = 0b000100;
 
+/// The most shared memory [`map_host_region`] syncs (see
+/// [`PageTableManager::map_1to1_synced`](crate::hyperpom::memory::PageTableManager::map_1to1_synced))
+/// rather than mapping directly, reporting host mappings: each sync compares it all, and larger
+/// regions (e.g. IOSurfaces, the window's pixels) are what the guest only hands over.
+const MAX_SYNCED_SIZE: u64 = 0x10_0000;
+
 /// Maps host memory `addr..addr + size`, within one host region described by `info`, into the
 /// VM 1:1, however `hv_vm_map` will take it:
 /// - Never pages SPTM may have typed executable: `hv_vm_map` panics the kernel on those (see
@@ -169,7 +192,10 @@ const ESR_FSC_TRANSLATION: u64 = 0b000100;
 ///   guest runs. So does executable memory (e.g. code remapped from a library), refreshed only if
 ///   it's shared.
 /// - Other shared memory is mapped as is, or, if its maximum protection doesn't allow writing
-///   (which `hv_vm_map` refuses, even read-only), as a refreshed copy too.
+///   (which `hv_vm_map` refuses, even read-only), as a refreshed copy too. Reporting host
+///   mappings, writable shared memory (up to [`MAX_SYNCED_SIZE`], and not also mapped elsewhere
+///   in this task) is a copy synced both ways at syscalls (`map_1to1_synced`), so the guest sees
+///   other tasks' writes only where they're reported.
 /// - Private memory gets private copies as the guest touches it (`map_1to1_lazy`), which needs it
 ///   writable. Read-only, it's copied once: a private mapping doesn't change underneath.
 pub(crate) fn map_host_region(
@@ -189,7 +215,19 @@ pub(crate) fn map_host_region(
     } else if shared {
         if info.external_pager != 0 || info.max_protection & crate::mach::VM_PROT_WRITE == 0 {
             vma.map_1to1_shadowed(addr, size, true)
+        } else if reporting_host_mappings()
+            && size as u64 <= MAX_SYNCED_SIZE
+            // Mapped twice in this task (e.g. a ring buffer made contiguous with mach_vm_remap),
+            // a copy of each wouldn't be the same memory.
+            && !crate::mach::aliased_elsewhere(addr, size as u64)
+        {
+            // Other tasks write to it too, which the guest must only see where it's reported.
+            log::debug!("syncing shared host memory {addr:#x}+{size:#x}");
+            vma.map_1to1_synced(addr, size, writable)
         } else {
+            if reporting_host_mappings() {
+                log::debug!("mapping shared host memory {addr:#x}+{size:#x} as is, unsynced");
+            }
             vma.map_1to1_host(addr, size, writable)
         }
     } else if writable {
@@ -1026,7 +1064,7 @@ impl VmManager {
             );
             return Ok(false);
         }
-        note_host_mapping(map_start, len as u64);
+        note_host_mapping_seen(&self.vma(), map_start, len as u64);
         log::debug!(
             "mapped host memory {map_start:#x}+{len:#x} (tag {}, protection {}, share mode {}) \
              the guest faulted on at {far:#x}",
@@ -1495,6 +1533,46 @@ mod tests {
         (0..pages)
             .map(|p| unsafe { (data.data().add(p * HOST_PAGE) as *const u64).read() })
             .collect()
+    }
+
+    #[test]
+    fn synced_memory_keeps_both_sides_writes_and_reports_the_hosts() -> Result<()> {
+        let _guard = VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut vm, code) = vm_running(&STORE_PER_PAGE)?;
+        let code = code.data() as u64;
+        let data = host_map(None, 2 * HOST_PAGE)?;
+        let data_addr = data.data() as u64;
+        let page = |i: u64| data_addr + i * HOST_PAGE as u64;
+        vm.vma().map_1to1_synced(data_addr, data.len(), true)?;
+
+        // The guest's write stays in its copy until synced, and another task's out of it.
+        store_per_page(&mut vm, code, 1, data_addr, 1)?;
+        unsafe { (page(0) as *mut u64).add(1).write(9) };
+        unsafe { (page(1) as *mut u64).write(7) };
+        assert_eq!(first_words(&data, 2), [0, 7]);
+        assert_eq!(vm.vma().read_qword(page(0))?, 1);
+        assert_eq!(vm.vma().read_qword(page(0) + 8)?, 0);
+        assert_eq!(vm.vma().read_qword(page(1))?, 0);
+
+        // Each gets the other's, and what the guest got is reported.
+        let pulled = vm.vma().refresh_shadows();
+        assert_eq!(pulled, [(page(0), HOST_PAGE as u64), (page(1), HOST_PAGE as u64)]);
+        assert_eq!(first_words(&data, 2), [1, 7]);
+        assert_eq!(vm.vma().read_qword(page(0) + 8)?, 9);
+        assert_eq!(vm.vma().read_qword(page(1))?, 7);
+
+        // Both writing the same word, the guest's wins, and there's nothing to report.
+        vm.vcpu.set_reg(av::Reg::PC, code)?;
+        vm.vcpu.set_reg(av::Reg::X0, 5)?;
+        vm.vcpu.set_reg(av::Reg::X1, data_addr)?;
+        vm.vcpu.set_reg(av::Reg::X2, 1)?;
+        // (Running syncs first, outside record/replay: nothing's changed yet.)
+        assert!(matches!(vm.run()?, VmRunResult::Brk));
+        unsafe { (page(0) as *mut u64).write(6) };
+        assert!(vm.vma().refresh_shadows().is_empty());
+        assert_eq!(first_words(&data, 2), [5, 7]);
+        assert_eq!(vm.vma().read_qword(page(0))?, 5);
+        Ok(())
     }
 
     #[test]
