@@ -125,7 +125,7 @@ pub fn exec(
 ) -> Result<(VmManager, Loader)> {
     debug!("exec {:?}", request);
     handler.prepare_for_exec();
-    drop(loader);
+    loader.release_to_placeholders();
     // Only one VM can exist per process, so the old one must be gone before creating another.
     drop(vm);
 

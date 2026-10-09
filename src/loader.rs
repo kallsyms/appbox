@@ -136,6 +136,19 @@ impl Loader {
         }
     }
 
+    /// Gives up the image's memory (on exec), leaving placeholders in its place (see
+    /// [`crate::layout::hold_for_guest`]) for the next image's, which goes in the same place:
+    /// unmapped, a host allocation made meanwhile (e.g. another thread's stack) could take it,
+    /// and be mapped over. Recording, it's the lowest free space there is (see
+    /// [`crate::layout::release_low_at_start`]), which is where those go.
+    pub(crate) fn release_to_placeholders(self) {
+        for mapping in &self.mappings {
+            crate::layout::hold_for_guest(mapping.data() as u64, mapping.len() as u64);
+            // Not to be unmapped, by the VM's reference to it either.
+            std::mem::forget(mapping.clone());
+        }
+    }
+
     /// Leaks the `MemoryMap`s we own that overlap a range the guest has unmapped. Dropping them
     /// would unmap the range again, clobbering whatever the host has since mapped there.
     pub(crate) fn leak_mappings_overlapping(&self, addr: u64, size: u64) {

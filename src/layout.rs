@@ -279,10 +279,29 @@ pub(crate) fn reserve_low_at_start() {
     *AT_START.lock().unwrap_or_else(|e| e.into_inner()) = Some(LowReservation::new());
 }
 
+/// Where the kernel puts memory it maps for the guest wherever it likes (see
+/// [`release_low_at_start`]), recording it: the top of what [`LowReservation`] holds. The free
+/// space below [`LOW_END`] is only from [`LOW_START`] to the shared region (at 0x1_8000_0000),
+/// the rest being the shared region, the GPU carveout and a guard, and the host process's own
+/// memory is at its start as it starts (its image, dyld's, malloc's first), well below this.
+const KERNEL_WINDOW_START: u64 = 0x1_2000_0000;
+
 /// Gives back the reservation [`reserve_low_at_start`] took, unless taken: a guest is about to run.
-pub(crate) fn release_low_at_start() {
+///
+/// Recording what the kernel maps for it (`for_kernel_only`), only the top of it is given back,
+/// for the kernel to put that memory in, as it puts it in the lowest free space: below, where
+/// the host process's own memory is, its layout differs from one run to the next (e.g. the
+/// memory malloc has by then), so that a replay could have its own memory where the recording's
+/// kernel put the guest's. Up there, nothing is mapped this early, and a replay keeps it free
+/// (see [`LowReservation::take`]).
+pub(crate) fn release_low_at_start(for_kernel_only: bool) {
     if let Some(reservation) = AT_START.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        reservation.keep_only(&[]);
+        if for_kernel_only {
+            // Held for good.
+            reservation.keep_only(&[(LOW_START, KERNEL_WINDOW_START - LOW_START)]);
+        } else {
+            reservation.keep_only(&[]);
+        }
     }
 }
 
@@ -362,6 +381,23 @@ impl LowReservation {
                 unsafe { mach_vm_deallocate(task, at, end - at) };
             }
         }
+    }
+}
+
+/// Maps a placeholder (as [`LowReservation`]'s) over `addr..addr + size`, replacing what's there,
+/// to hold it for the guest.
+pub(crate) fn hold_for_guest(addr: u64, size: u64) {
+    let mut at = addr;
+    let kr = unsafe {
+        mach_vm_allocate(
+            nix::libc::mach_task_self(),
+            &mut at,
+            size,
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE | vm_make_tag(PLACEHOLDER_TAG),
+        )
+    };
+    if kr != KERN_SUCCESS {
+        debug!("holding {addr:#x}+{size:#x} for the guest: kern_return_t={kr}");
     }
 }
 

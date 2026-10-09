@@ -527,7 +527,7 @@ impl GuestBuilder {
     }
 
     pub fn build(self) -> Result<Guest> {
-        crate::layout::release_low_at_start();
+        crate::layout::release_low_at_start(self.report_host_mappings);
         let mut handler = DefaultTrapHandler::new(self.threading)?;
         handler.catch_host_signals = self.catch_host_signals;
         crate::vm::report_host_mappings(self.report_host_mappings);
