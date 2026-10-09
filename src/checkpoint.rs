@@ -432,6 +432,9 @@ mod tests {
             .mapped_one_to_one_host_pages()
             .into_iter()
             .map(|page| {
+                // As the guest would see it: the shared cache's pointers rebased (and so no
+                // longer the file's pages).
+                crate::dyld::rebase_pending(page, 0x4000);
                 let task = unsafe { nix::libc::mach_task_self() };
                 let mut info = PageInfo::default();
                 let mut count = (std::mem::size_of::<PageInfo>() / 4) as u32;

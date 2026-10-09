@@ -25,12 +25,14 @@ pub struct SharedCache {
     pub reservation: Rc<MemoryMap>,
     pub slide: usize,
     pub mappings: Vec<Rc<MemoryMap>>,
-    // Subset of `mappings`, when mapped from the system's cache files. Until written, their
-    // file-backed pages are the same physical pages the host's own shared region executes, which
-    // SPTM types XNU_USER_EXEC; handing those to hv_vm_map panics the kernel
-    // (VIOLATION_ILLEGAL_MAPPING_TYPE). They're mapped into the VM lazily so only pages the guest
-    // touches get copied. A private copy of the files (see `private_copy`) has no such pages.
-    executable_mappings: Vec<Rc<MemoryMap>>,
+    // Subset of `mappings` mapped into the VM lazily, as the guest touches their pages:
+    // - Those with pointers to rebase, rebased as they're mapped (see `rebase_pending`).
+    // - When mapped from the system's cache files, executable ones. Until written, their
+    //   file-backed pages are the same physical pages the host's own shared region executes,
+    //   which SPTM types XNU_USER_EXEC; handing those to hv_vm_map panics the kernel
+    //   (VIOLATION_ILLEGAL_MAPPING_TYPE). Lazily, only pages the guest touches get copied. A
+    //   private copy of the files (see `private_copy`) has no such pages.
+    lazy_mappings: Vec<Rc<MemoryMap>>,
     executable_pages_shared: bool,
     /// Loaded on first use: it's large (every symbol the cache exports, millions), and only
     /// needed to symbolicate.
@@ -67,6 +69,198 @@ fn read_vec_at<T: Clone>(file: &File, offset: u64, count: usize) -> Result<Vec<T
     Ok(vec)
 }
 
+
+/// How a cache mapping's pointers are rebased (its slide info's version, and what it adds).
+#[derive(Clone, Copy, Debug)]
+enum SlideFormat {
+    V3 { auth_value_add: u64 },
+    V5 { value_add: u64 },
+}
+
+/// A page of the shared cache whose pointers haven't been rebased yet.
+#[derive(Clone, Copy, Debug)]
+struct PendingPage {
+    /// Its slide info's page start: where its chain of pointers starts, in bytes.
+    first: u16,
+    page_size: u32,
+    format: SlideFormat,
+    slide: u64,
+}
+
+/// The shared cache's pages not rebased yet, by host (and guest) address, which
+/// [`rebase_pending`] rebases as anything first touches them: the guest (as its lazy mappings
+/// fault in), appbox reading or writing guest memory, or the kernel, as a syscall's arguments
+/// point to them.
+///
+/// That last one only covers what the arguments point to directly. The kernel would read
+/// pointers not rebased yet in a page the guest hasn't touched, which only a pointer in another
+/// such page (a static structure pointing to another, both untouched) leads to.
+#[derive(Default)]
+pub(crate) struct PendingRebases {
+    pages: std::collections::BTreeMap<u64, PendingPage>,
+    /// The range they're all in, for a quick check.
+    bounds: (u64, u64),
+}
+
+static PENDING_REBASES: Mutex<PendingRebases> = Mutex::new(PendingRebases {
+    pages: std::collections::BTreeMap::new(),
+    bounds: (0, 0),
+});
+/// Whether there are any [`PENDING_REBASES`], and the range they're in, so that checking memory
+/// nothing's left to rebase in takes no lock.
+static ANY_PENDING_REBASES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PENDING_REBASES_START: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_REBASES_END: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn lock_pending() -> std::sync::MutexGuard<'static, PendingRebases> {
+    PENDING_REBASES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl PendingRebases {
+    fn add(&mut self, addr: u64, page: PendingPage) {
+        let end = addr + page.page_size as u64;
+        self.bounds = if self.pages.is_empty() {
+            (addr, end)
+        } else {
+            (self.bounds.0.min(addr), self.bounds.1.max(end))
+        };
+        self.pages.insert(addr, page);
+        PENDING_REBASES_START.store(self.bounds.0, std::sync::atomic::Ordering::Relaxed);
+        PENDING_REBASES_END.store(self.bounds.1, std::sync::atomic::Ordering::Relaxed);
+        ANY_PENDING_REBASES.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn clear(&mut self) {
+        self.pages.clear();
+        ANY_PENDING_REBASES.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The most bytes a cache page (in its slide info) can have.
+const MAX_SLIDE_PAGE_SIZE: u64 = 0x4000;
+
+/// Rebases the shared cache's pages in `addr..addr + len` that aren't yet (see
+/// [`PendingRebases`]), before anything reads (or writes) them.
+pub(crate) fn rebase_pending(addr: u64, len: u64) {
+    if !ANY_PENDING_REBASES.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let end = addr.saturating_add(len.max(1));
+    if end <= PENDING_REBASES_START.load(std::sync::atomic::Ordering::Relaxed)
+        || addr >= PENDING_REBASES_END.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut pending = lock_pending();
+    if end <= pending.bounds.0 || addr >= pending.bounds.1 {
+        return;
+    }
+    let from = addr.saturating_sub(MAX_SLIDE_PAGE_SIZE - 1);
+    let pages: Vec<(u64, PendingPage)> = pending
+        .pages
+        .range(from..end)
+        .filter(|(&page, info)| page + info.page_size as u64 > addr)
+        .map(|(&page, &info)| (page, info))
+        .collect();
+    for (page, info) in pages {
+        // SAFETY: the page is in the cache's private, writable mapping, and nothing has read its
+        // pointers yet.
+        unsafe { rebase_page(page, info) };
+        pending.pages.remove(&page);
+    }
+    if pending.pages.is_empty() {
+        ANY_PENDING_REBASES.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Rebases what the arguments of a syscall about to be made point to in the shared cache, as
+/// the kernel may read it.
+pub(crate) fn rebase_pending_args(args: &[u64; 16]) {
+    if !ANY_PENDING_REBASES.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    // Pointers are in the first 8; a structure may run onto the next page.
+    for &arg in &args[..8] {
+        rebase_pending(arg, MAX_SLIDE_PAGE_SIZE);
+    }
+}
+
+/// Rebases the pointers in the page at `page`, following its chain from `info.first`.
+///
+/// # Safety
+///
+/// `page` must be a writable cache page whose pointers haven't been rebased.
+unsafe fn rebase_page(page: u64, info: PendingPage) {
+    let mut delta = info.first / std::mem::size_of::<u64>() as u16;
+    match info.format {
+        SlideFormat::V3 { auth_value_add } => {
+            let mut loc = page as *mut dyld_cache_slide_pointer3;
+            loop {
+                loc = loc.add(delta as _);
+                let locref: &mut dyld_cache_slide_pointer3 = &mut *loc;
+                delta = locref.plain.offsetToNextPointer() as _;
+                if locref.auth.authenticated() != 0 {
+                    locref.raw =
+                        locref.auth.offsetFromSharedCacheBase() + info.slide + auth_value_add;
+                } else {
+                    let value51: u64 = locref.plain.pointerValue();
+                    let top8 = value51 & 0x0007F80000000000;
+                    let bottom43 = value51 & 0x000007FFFFFFFFFF;
+                    let target_value = (top8 << 13) | bottom43;
+                    locref.raw = target_value + info.slide;
+                }
+                if delta == 0 {
+                    break;
+                }
+            }
+        }
+        SlideFormat::V5 { value_add } => {
+            let mut loc = page as *mut dyld_cache_slide_pointer5;
+            loop {
+                loc = loc.add(delta as _);
+                let locref: &mut dyld_cache_slide_pointer5 = &mut *loc;
+                delta = locref.regular.next() as _;
+                let mut new_value = locref.regular.runtimeOffset() + value_add + info.slide;
+                if locref.auth.auth() == 0 {
+                    new_value |= locref.regular.high8() << 56;
+                }
+                locref.raw = new_value;
+                if delta == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Where the guest's shared cache goes, if it's free: a fixed place, so that it's the same
+/// whatever else the host process has mapped (e.g. a replay, which has loaded its recording),
+/// above appbox's pool for the guest's mappings (`trap::FIXED_MAP_BASE`).
+const CACHE_ADDRESS: u64 = 0x90_0000_0000;
+
+/// Reserves `size` bytes for the guest's shared cache, at [`CACHE_ADDRESS`] if it's free, or
+/// wherever there's room.
+fn reserve_cache(size: u64) -> Result<MemoryMap> {
+    let options = [MapOption::MapReadable, MapOption::MapWritable];
+    // MAP_FIXED would replace whatever's there, so check it's free first (and before anything
+    // else could take it: appbox maps the guest's cache before it runs).
+    let mut probe = CACHE_ADDRESS;
+    let task = unsafe { nix::libc::mach_task_self() };
+    let kr = unsafe {
+        crate::mach::mach_vm_allocate(task, &mut probe, size, crate::mach::VM_FLAGS_FIXED)
+    };
+    if kr == crate::mach::KERN_SUCCESS {
+        unsafe { crate::mach::mach_vm_deallocate(task, probe, size) };
+        let fixed = [&options[..], &[MapOption::MapAddr(CACHE_ADDRESS as *const u8)]].concat();
+        return Ok(MemoryMap::new(size as usize, &fixed)?);
+    }
+    warn!("{CACHE_ADDRESS:#x} isn't free for the shared cache (kern_return_t={kr})");
+    Ok(MemoryMap::new(size as usize, &options)?)
+}
+
 impl SharedCache {
     /// The system's shared cache, mapped from a private copy of its files if one can be made.
     pub fn new_system_cache() -> Result<Self> {
@@ -99,10 +293,9 @@ impl SharedCache {
             )
         });
         trace!("dyld cache magic: {}", magic.trim_end_matches('\0'));
-        let reservation = MemoryMap::new(
-            cache_header.sharedRegionSize as usize,
-            &[MapOption::MapReadable, MapOption::MapWritable],
-        )?;
+        // What a cache mapped here before (e.g. before an exec) had left to rebase is gone.
+        lock_pending().clear();
+        let reservation = reserve_cache(cache_header.sharedRegionSize)?;
         let slide = (reservation.data() as u64 - cache_header.sharedRegionStart) as usize;
         trace!(
             "main cache at {:p}, slide 0x{:x}",
@@ -114,7 +307,7 @@ impl SharedCache {
             reservation: Rc::new(reservation),
             slide,
             mappings: vec![],
-            executable_mappings: vec![],
+            lazy_mappings: vec![],
             executable_pages_shared,
             symbol_map: OnceLock::new(),
             cache_path: cache_path.to_path_buf(),
@@ -221,113 +414,83 @@ impl SharedCache {
                 ],
             )?;
 
+            // Rebased lazily, as each page is first touched (see `rebase_pending`): rebasing all
+            // of it took most of a guest's startup (~240 ms, ~400 MiB of pointers).
+            let mut rebased_lazily = false;
             if mapping_info.slideInfoFileSize > 0 {
                 let slide_version: u32 = read_at(&cache, mapping_info.slideInfoFileOffset)?;
-                match slide_version {
+                let sib = read_u64_aligned_bytes(
+                    &cache,
+                    mapping_info.slideInfoFileOffset,
+                    mapping_info.slideInfoFileSize as usize,
+                )?;
+                // https://github.com/apple-oss-distributions/dyld/blob/18d3cb0f6b46707fee6d315cccccf7af8a8dbe57/cache-builder/dyld_cache_format.h#L339
+                // https://github.com/apple-oss-distributions/dyld/blob/d552c40cd1de105f0ec95008e0e0c0972de43456/cache-builder/dyld_cache_format.h#L504
+                let (format, page_size, page_starts, no_rebase) = match slide_version {
                     3 => {
-                        let sib = read_u64_aligned_bytes(
-                            &cache,
-                            mapping_info.slideInfoFileOffset,
-                            mapping_info.slideInfoFileSize as usize,
-                        )?;
                         let slide_info: &dyld_cache_slide_info3 =
                             unsafe { &*(sib.as_ptr() as *const dyld_cache_slide_info3) };
-
-                        // https://github.com/apple-oss-distributions/dyld/blob/18d3cb0f6b46707fee6d315cccccf7af8a8dbe57/cache-builder/dyld_cache_format.h#L339
-                        for (i, &delta) in unsafe {
+                        let page_starts = unsafe {
                             slide_info
                                 .page_starts
                                 .as_slice(slide_info.page_starts_count as _)
-                        }
-                        .iter()
-                        .enumerate()
-                        {
-                            let mut delta = delta;
-                            if delta == DYLD_CACHE_SLIDE_V3_PAGE_ATTR_NO_REBASE as _ {
-                                continue;
-                            }
-                            delta /= std::mem::size_of::<u64>() as u16;
-                            let page_start: *mut u8 =
-                                unsafe { mapping.data().add(i * slide_info.page_size as usize) };
-                            let mut loc: *mut dyld_cache_slide_pointer3 = page_start as _;
-                            loop {
-                                unsafe {
-                                    loc = loc.add(delta as _);
-                                    let locref: &mut dyld_cache_slide_pointer3 = &mut *loc;
-                                    delta = locref.plain.offsetToNextPointer() as _;
-                                    if locref.auth.authenticated() != 0 {
-                                        locref.raw = locref.auth.offsetFromSharedCacheBase()
-                                            + self.slide as u64
-                                            + slide_info.auth_value_add;
-                                    } else {
-                                        let value51: u64 = locref.plain.pointerValue();
-                                        let top8 = value51 & 0x0007F80000000000;
-                                        let bottom43 = value51 & 0x000007FFFFFFFFFF;
-                                        let target_value = (top8 << 13) | bottom43;
-                                        locref.raw = target_value + self.slide as u64;
-                                    }
-                                    if delta == 0 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                        };
+                        (
+                            SlideFormat::V3 {
+                                auth_value_add: slide_info.auth_value_add,
+                            },
+                            slide_info.page_size,
+                            page_starts,
+                            DYLD_CACHE_SLIDE_V3_PAGE_ATTR_NO_REBASE as u16,
+                        )
                     }
                     5 => {
-                        let sib = read_u64_aligned_bytes(
-                            &cache,
-                            mapping_info.slideInfoFileOffset,
-                            mapping_info.slideInfoFileSize as usize,
-                        )?;
                         let slide_info: &dyld_cache_slide_info5 =
                             unsafe { &*(sib.as_ptr() as *const dyld_cache_slide_info5) };
-                        for (i, &delta) in unsafe {
+                        let page_starts = unsafe {
                             slide_info
                                 .page_starts
                                 .as_slice(slide_info.page_starts_count as _)
-                        }
-                        .iter()
-                        .enumerate()
-                        {
-                            let mut delta = delta;
-                            if delta == DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE as _ {
-                                continue;
-                            }
-                            // https://github.com/apple-oss-distributions/dyld/blob/d552c40cd1de105f0ec95008e0e0c0972de43456/cache-builder/dyld_cache_format.h#L504
-                            delta /= std::mem::size_of::<u64>() as u16;
-                            let page_start: *mut u8 =
-                                unsafe { mapping.data().add(i * slide_info.page_size as usize) };
-                            let mut loc: *mut dyld_cache_slide_pointer5 = page_start as _;
-                            loop {
-                                unsafe {
-                                    loc = loc.add(delta as _);
-                                    let locref: &mut dyld_cache_slide_pointer5 = &mut *loc;
-                                    delta = locref.regular.next() as _;
-                                    let mut new_value = locref.regular.runtimeOffset()
-                                        + slide_info.value_add
-                                        + self.slide as u64;
-                                    if locref.auth.auth() == 0 {
-                                        new_value = new_value | (locref.regular.high8() << 56);
-                                    }
-                                    locref.raw = new_value;
-                                    if delta == 0 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                        };
+                        (
+                            SlideFormat::V5 {
+                                value_add: slide_info.value_add,
+                            },
+                            slide_info.page_size,
+                            page_starts,
+                            DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE as u16,
+                        )
                     }
                     _ => {
                         bail!(format!("unsupported slide version {}", slide_version))
                     }
+                };
+                let mut pending = lock_pending();
+                for (i, &first) in page_starts.iter().enumerate() {
+                    if first == no_rebase {
+                        continue;
+                    }
+                    let page = map_addr + i as u64 * page_size as u64;
+                    pending.add(
+                        page,
+                        PendingPage {
+                            first,
+                            page_size,
+                            format,
+                            slide: self.slide as u64,
+                        },
+                    );
                 }
+                rebased_lazily = true;
             } else {
                 trace!("no slide info for mapping 0x{:x}", mapping_info.address);
             }
 
             let mapping = Rc::new(mapping);
-            if self.executable_pages_shared && mapping_info.maxProt & VM_PROT_EXECUTE != 0 {
-                self.executable_mappings.push(mapping.clone());
+            if self.executable_pages_shared && mapping_info.maxProt & VM_PROT_EXECUTE != 0
+                || rebased_lazily
+            {
+                self.lazy_mappings.push(mapping.clone());
             }
             self.mappings.push(mapping);
         }
@@ -347,9 +510,9 @@ impl SharedCache {
                 unsafe { mapping.data().add(mapping.len()) }
             );
             if self
-                .executable_mappings
+                .lazy_mappings
                 .iter()
-                .any(|executable| Rc::ptr_eq(executable, mapping))
+                .any(|lazy| Rc::ptr_eq(lazy, mapping))
             {
                 vm.vma()
                     .map_1to1_lazy(mapping.data() as _, mapping.len(), av::MemPerms::RWX)?;

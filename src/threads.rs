@@ -241,8 +241,117 @@ pub(crate) enum Forwarded {
 }
 
 // How long a syscall can take before its thread is treated as blocked and another thread (if
-// any) is run instead.
+// any) is run instead (but see `waits_on_others`).
 const BLOCKING_THRESHOLD: Duration = Duration::from_millis(1);
+
+/// `mach_absolute_time` and `mach_continuous_time`'s traps, which libsystem makes as the guest's
+/// commpage says there's no user timebase.
+const MACH_ARM_TRAP_ABSTIME: u64 = -3i64 as u64;
+const MACH_ARM_TRAP_CONTTIME: u64 = -4i64 as u64;
+
+/// Syscalls that run on the vCPU's host thread rather than going to the guest thread's proxy and
+/// back, which costs two thread wakeups (~4–5 µs), several times what these take: ones that never
+/// wait on another thread or an event, and whose effects don't depend on which host thread makes
+/// them (as ulock and psynch ownership, thread ports or signal masks do). So task-wide state
+/// (ports, timers, identity, time), and quick metadata lookups.
+fn runs_inline(num: u64) -> bool {
+    use crate::syscalls::*;
+    matches!(
+        num,
+        SYS_getpid
+            | SYS_getppid
+            | SYS_getuid
+            | SYS_geteuid
+            | SYS_getgid
+            | SYS_getegid
+            | SYS_issetugid
+            | SYS_getrlimit
+            | SYS_gettimeofday
+            | SYS_getentropy
+            | SYS_csops
+            | SYS_csops_audittoken
+            | SYS_sysctl
+            | SYS_sysctlbyname
+            | SYS_stat64
+            | SYS_lstat64
+            | SYS_fstat64
+            | SYS_fstatat64
+            | SYS_statfs64
+            | SYS_fstatfs64
+            | SYS_access
+            | SYS_faccessat
+            | SYS_readlink
+            | SYS_readlinkat
+            | SYS_lseek
+            | SYS_getattrlist
+            | SYS_fgetattrlist
+            | SYS_getattrlistat
+            | TRAP_task_self
+            | TRAP_mach_reply_port
+            | TRAP_mach_vm_protect
+            | TRAP_mach_port_allocate
+            | TRAP_mach_port_deallocate
+            | TRAP_mach_port_mod_refs
+            | TRAP_mach_port_move_member
+            | TRAP_mach_port_insert_right
+            | TRAP_mach_port_insert_member
+            | TRAP_mach_port_extract_member
+            | TRAP_mach_port_construct
+            | TRAP_mach_port_destruct
+            | TRAP_mach_port_type
+            | TRAP_mach_port_get_attributes
+            | TRAP_mach_port_guard
+            | TRAP_mach_port_unguard
+            | TRAP_mach_port_request_notification
+            | TRAP_mk_timer_create
+            | TRAP_mk_timer_destroy
+            | TRAP_mk_timer_arm
+            | TRAP_mk_timer_arm_leeway
+            | TRAP_mk_timer_cancel
+            | TRAP_semaphore_signal
+            | TRAP_semaphore_signal_all
+            | MACH_ARM_TRAP_ABSTIME
+            | MACH_ARM_TRAP_CONTTIME
+    )
+}
+
+/// Syscalls that usually wait on another thread (or an event): locks, condition variables,
+/// semaphores, child processes, kevents, and Mach messages received without one sent first. A
+/// time-shared thread making one gives the vCPU up as soon as it's handed to its proxy.
+fn waits_on_others(num: u64, args: &[u64; 16]) -> bool {
+    use crate::syscalls::*;
+    const MACH64_SEND_MSG: u64 = 0x1;
+    const MACH64_RCV_MSG: u64 = 0x2;
+    match num {
+        SYS_ulock_wait
+        | SYS_ulock_wait2
+        | SYS_psynch_mutexwait
+        | SYS_psynch_cvwait
+        | SYS_psynch_rw_rdlock
+        | SYS_psynch_rw_wrlock
+        | SYS___semwait_signal
+        | SYS___semwait_signal_nocancel
+        | SYS_wait4
+        | SYS_wait4_nocancel
+        | SYS_select
+        | SYS_select_nocancel
+        | SYS_pselect
+        | SYS_pselect_nocancel
+        | SYS_poll
+        | SYS_poll_nocancel
+        | SYS_kevent
+        | SYS_kevent64
+        | SYS_kevent_qos
+        | SYS_kevent_id
+        | TRAP_semaphore_wait
+        | TRAP_semaphore_wait_signal
+        | TRAP_semaphore_timedwait
+        | TRAP_semaphore_timedwait_signal => true,
+        // Waiting for a message, rather than a reply to one it sends (which is usually quick).
+        TRAP_mach_msg2 => args[1] & (MACH64_SEND_MSG | MACH64_RCV_MSG) == MACH64_RCV_MSG,
+        _ => false,
+    }
+}
 
 pub(crate) struct Threads {
     model: ThreadingModel,
@@ -647,13 +756,14 @@ impl Threads {
         may_block: bool,
     ) -> Result<Forwarded> {
         let id = self.current();
+        // A syscall that can't block runs on the caller, in either model: the hand-off to the
+        // proxy and back costs more than most syscalls themselves.
+        if !may_block || runs_inline(num) {
+            return Ok(Forwarded::Returned(forward_syscall(num, args)));
+        }
         if self.model == ThreadingModel::Parallel {
-            // Nothing waits on another thread here: a syscall that can't block runs on the
-            // caller, and one that can on the thread's proxy, which tells the thread's host
-            // thread once it's done.
-            if !may_block {
-                return Ok(Forwarded::Returned(forward_syscall(num, args)));
-            }
+            // Nothing waits on another thread here: a syscall that can block runs on the thread's
+            // proxy, which tells the thread's host thread once it's done.
             let thread = self.current_thread();
             let reply = thread.mailbox.clone().expect("parallel threads have mailboxes");
             thread
@@ -672,13 +782,20 @@ impl Threads {
             .send(Job { num, args: *args, reply })
             .context("syscall proxy thread exited")?;
 
-        let mut waited_long = !may_block;
+        // One that waits on another thread (or an event) gives the vCPU up right away, rather
+        // than after BLOCKING_THRESHOLD: what it waits for is likely another guest thread's doing.
+        let threshold = if waits_on_others(num, args) {
+            Duration::ZERO
+        } else {
+            BLOCKING_THRESHOLD
+        };
+        let mut waited_long = false;
         loop {
             let messages = self.messages.as_ref().expect("time-shared threads keep messages");
             let message = if waited_long {
                 Some(messages.recv().context("syscall proxies exited")?)
             } else {
-                match messages.recv_timeout(BLOCKING_THRESHOLD) {
+                match messages.recv_timeout(threshold) {
                     Ok(message) => Some(message),
                     Err(RecvTimeoutError::Timeout) => None,
                     Err(RecvTimeoutError::Disconnected) => anyhow::bail!("syscall proxies exited"),
@@ -692,7 +809,7 @@ impl Threads {
                 None => waited_long = true,
             }
             let others_ready = self.next_runnable().is_some() || !self.kevents_pending.is_empty();
-            if may_block && waited_long && others_ready {
+            if waited_long && others_ready {
                 let regs = Registers::save_at_syscall(vcpu)?;
                 self.current_thread().state = State::Blocked(regs);
                 self.current = None;

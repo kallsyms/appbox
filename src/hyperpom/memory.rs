@@ -1773,6 +1773,11 @@ impl PageTableManager {
         let pages_per_chunk = (LAZY_ONE_TO_ONE_CHUNK / HOST_PAGE_SIZE) as usize;
         let chunk_start = page / pages_per_chunk * pages_per_chunk;
         let chunk_end = (chunk_start + pages_per_chunk).min(range.pages.len());
+        // The shared cache's pointers, rebased as the guest first touches them.
+        crate::dyld::rebase_pending(
+            range.host_addr + chunk_start as u64 * HOST_PAGE_SIZE,
+            (chunk_end - chunk_start) as u64 * HOST_PAGE_SIZE,
+        );
         let mut mapped_runs = Vec::new();
         let mut page = chunk_start;
         while page < chunk_end {
@@ -2431,6 +2436,9 @@ impl VirtMemAllocator {
 
     /// Saves a host page's contents for the current interval, unless already saved.
     fn save_page(&mut self, host_page: u64) {
+        // Saved as the guest would see it, and has from then on: the shared cache's pointers
+        // rebased.
+        crate::dyld::rebase_pending(host_page, HOST_PAGE_SIZE);
         let Some(interval) = self.memory_intervals.last_mut() else {
             return;
         };
@@ -2942,6 +2950,8 @@ impl VirtMemAllocator {
         let end = addr
             .checked_add(len as u64)
             .ok_or(MemoryError::Overflow(addr, len))?;
+        // The shared cache's pointers, rebased as anything first touches them.
+        crate::dyld::rebase_pending(addr, len as u64);
         let mut cursor = addr;
         while cursor < end {
             let page_end = align_virt_page!(cursor) + VIRT_PAGE_SIZE as u64;

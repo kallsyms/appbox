@@ -259,6 +259,8 @@ pub fn forward_syscall(num: u64, args: &[u64; 16]) -> (u64, u64, u64) {
     let remap_size = (num == syscalls::TRAP_mach_msg2)
         .then(|| unsafe { crate::mach::remap_request_size(args) })
         .flatten();
+    // The kernel may read the shared cache pages they point to.
+    crate::dyld::rebase_pending_args(args);
     unsafe {
         // The results stay in x0 and x1: copying them out to other registers would let the
         // compiler pick x1 for ret0, clobbering ret1 before it's read.
@@ -1070,6 +1072,9 @@ impl DefaultTrapHandler {
                 "Unhandled fault".to_string(),
             )));
         }
+        // What the arguments point to in the shared cache, which emulating the syscall (as well
+        // as the kernel) may read directly.
+        crate::dyld::rebase_pending_args(&ctx.args);
 
         let num = ctx.num;
         let mut args = ctx.args;

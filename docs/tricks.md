@@ -37,6 +37,19 @@ itself: it reserves the region, maps each subcache's mappings, and applies the s
 `shared_region_check_np` then returns our copy's address. See Apple's `dsc_extractor.cpp`
 when a new cache or slide format shows up.
 
+- **A fixed address.** The region goes at `0x90_0000_0000` if it's free (otherwise wherever
+  there's room). The address mmap picked used to depend on what else the host process had
+  mapped, so a replay that had loaded a large recording put it somewhere else.
+- **Rebased lazily.** Applying the slide info rewrites every pointer in about 26,000 pages,
+  which took most of a guest's startup (~240 ms of ~270). Instead, pages are rebased as
+  anything first touches them (`dyld::rebase_pending`):
+  - the guest, as the mappings with pointers to rebase fault into the VM a chunk at a time;
+  - appbox, reading or writing guest memory, or saving a page for a checkpoint;
+  - the kernel, for pages a syscall's arguments point into.
+  
+  The gap: the kernel reading pointers in a page the guest hasn't touched, reached only
+  through another such page (a static structure pointing to another, both untouched).
+
 It maps a private copy of the files, not the system's own in the OS cryptex, so the text pages
 are clean file pages rather than the host's executable ones:
 - The kernel can page them in and out.
@@ -264,8 +277,21 @@ Each guest thread has a host proxy thread that runs its forwarded syscalls. The 
 sees one thread per guest thread, with the right thread port, ulock ownership, signal mask and
 QoS. A forwarded syscall that hasn't returned after 1 ms, while another guest thread could run,
 blocks its guest thread instead of the vCPU. Its result is written into the thread's saved
-registers when the proxy returns. Syscalls that map or unmap memory never switch threads, since
-the VM has to be updated right after them.
+registers when the proxy returns.
+
+The hand-off to the proxy and back costs two thread wakeups, ~4–5 µs, several times what most
+syscalls take (a VM exit and entry is ~0.7 µs). So some syscalls run on the vCPU's own host
+thread instead (`threads::runs_inline`):
+- Those that map or unmap memory, since the VM has to be updated right after them.
+- Those that never wait on another thread or an event, and whose effects don't depend on which
+  host thread makes them: task-wide state (ports, timers, identity, time) and quick metadata
+  lookups. Not ulock or psynch calls, whose ownership is the calling thread's, nor anything
+  about the calling thread itself.
+
+Time-shared, a syscall that usually waits on another guest thread (locks, condition variables,
+semaphores, kevents, wait4, a Mach message received without one sent first;
+`threads::waits_on_others`) gives the vCPU up as soon as it's handed to its proxy, rather than
+after 1 ms: what it's waiting for is probably another guest thread's doing.
 
 ### libdispatch without kernel workqueues
 
