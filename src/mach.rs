@@ -23,6 +23,20 @@ unsafe extern "C" {
         size: u64,
     ) -> i32;
 
+    pub(crate) fn mach_vm_remap(
+        target: nix::libc::mach_port_t,
+        target_address: *mut u64,
+        size: u64,
+        mask: u64,
+        flags: i32,
+        src_task: nix::libc::mach_port_t,
+        src_address: u64,
+        copy: i32,
+        cur_protection: *mut i32,
+        max_protection: *mut i32,
+        inheritance: u32,
+    ) -> i32;
+
     pub(crate) fn mach_vm_inherit(
         target: nix::libc::mach_port_t,
         address: u64,
@@ -96,12 +110,15 @@ const MACH_MSG_PORT_DESCRIPTOR_SIZE: u64 = 12;
 const MACH_MSG_DESCRIPTOR_SIZE: u64 = 16;
 
 /// The out-of-line memory (and port arrays) in the message a successful `mach_msg2_trap` with
-/// `args` received, as (address, size). The kernel maps it wherever it likes, so appbox has to
+/// `args` received, as (address, size), moved into [`KERNEL_MEMORY_BASE`]'s region (see
+/// [`relocate_kernel_memory`]) with the message's descriptors pointing there: where the kernel
+/// put it depends on what else the process has, which a replay's doesn't share. appbox has to
 /// map it into the VM itself.
 ///
 /// # Safety
 ///
-/// `args` must be those of a `mach_msg2_trap` that returned `ret`, so its message is readable.
+/// `args` must be those of a `mach_msg2_trap` that returned `ret`, so its message is readable
+/// (and writable).
 pub(crate) unsafe fn received_ool_memory(args: &[u64; 16], ret: u64) -> Vec<(u64, u64)> {
     let options = args[1];
     if ret != KERN_SUCCESS as u64 || options & MACH64_RCV_MSG == 0 {
@@ -119,6 +136,97 @@ pub(crate) unsafe fn received_ool_memory(args: &[u64; 16], ret: u64) -> Vec<(u64
         args[0]
     };
 
+    ool_descriptors(msg)
+        .into_iter()
+        .map(|ool| match relocate_kernel_memory(ool.address, ool.len) {
+            Some(moved) => {
+                std::ptr::write_unaligned(ool.descriptor as *mut u64, moved);
+                (moved, ool.len)
+            }
+            None => (ool.address, ool.len),
+        })
+        .collect()
+}
+
+/// Where appbox moves memory the kernel put wherever it liked for the guest (see
+/// [`relocate_kernel_memory`]), reserved in every appbox process (see
+/// [`reserve_kernel_memory_region`]), above the shared cache's.
+pub(crate) const KERNEL_MEMORY_BASE: u64 = 0xa0_0000_0000;
+const KERNEL_MEMORY_SIZE: u64 = 0x40_0000_0000;
+/// The next free address in [`KERNEL_MEMORY_BASE`]'s region: it's only ever bumped, so that
+/// where something was (recorded, say) is never needed again once it's gone.
+static KERNEL_MEMORY_NEXT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(KERNEL_MEMORY_BASE);
+
+/// Reserves [`KERNEL_MEMORY_BASE`]'s region, with placeholders that guest memory may be mapped
+/// over (see `layout::PLACEHOLDER_TAG`), so that nothing else in the process lands there.
+pub(crate) fn reserve_kernel_memory_region() {
+    let mut addr = KERNEL_MEMORY_BASE;
+    let kr = unsafe {
+        mach_vm_allocate(
+            nix::libc::mach_task_self(),
+            &mut addr,
+            KERNEL_MEMORY_SIZE,
+            VM_FLAGS_FIXED | ((crate::layout::PLACEHOLDER_TAG as i32) << 24),
+        )
+    };
+    if kr != KERN_SUCCESS {
+        log::warn!("reserving {KERNEL_MEMORY_BASE:#x} for memory the kernel maps: {kr:#x}");
+    }
+}
+
+/// Moves memory the kernel mapped for the guest at `addr` (`len` bytes, the rest of its pages
+/// being its too) into [`KERNEL_MEMORY_BASE`]'s region, without copying it. Returns where `addr`
+/// is now, or `None` if it stays.
+pub(crate) fn relocate_kernel_memory(addr: u64, len: u64) -> Option<u64> {
+    const PAGE: u64 = 0x4000;
+    let start = addr & !(PAGE - 1);
+    let size = (addr + len).next_multiple_of(PAGE) - start;
+    let mut moved = KERNEL_MEMORY_NEXT.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+    if moved + size > KERNEL_MEMORY_BASE + KERNEL_MEMORY_SIZE {
+        return None;
+    }
+    let task = unsafe { nix::libc::mach_task_self() };
+    let (mut cur, mut max) = (0, 0);
+    let kr = unsafe {
+        mach_vm_remap(
+            task,
+            &mut moved,
+            size,
+            0,
+            VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            task,
+            start,
+            0,
+            &mut cur,
+            &mut max,
+            1, // VM_INHERIT_COPY
+        )
+    };
+    if kr != KERN_SUCCESS {
+        log::debug!("moving kernel memory {start:#x}+{size:#x}: {kr:#x}");
+        return None;
+    }
+    unsafe { mach_vm_deallocate(task, start, size) };
+    Some(moved + (addr - start))
+}
+
+/// An out-of-line memory (or port array) descriptor in a message.
+struct OolDescriptor {
+    /// Where the descriptor is (its address first).
+    descriptor: u64,
+    address: u64,
+    len: u64,
+    /// Whether the sender has the kernel deallocate it as it's sent.
+    deallocate: bool,
+}
+
+/// The out-of-line memory (and port array) descriptors in the message at `msg`.
+///
+/// # Safety
+///
+/// `msg` must be a readable message.
+unsafe fn ool_descriptors(msg: u64) -> Vec<OolDescriptor> {
     let read_u32 = |offset: u64| std::ptr::read_unaligned((msg + offset) as *const u32);
     let bits = read_u32(0);
     let size = read_u32(4) as u64;
@@ -149,8 +257,14 @@ pub(crate) unsafe fn received_ool_memory(args: &[u64; 16], ret: u64) -> Vec<(u64
                 if kind == MACH_MSG_OOL_PORTS_DESCRIPTOR {
                     len *= std::mem::size_of::<nix::libc::mach_port_t>() as u64;
                 }
+                let deallocate = std::ptr::read((descriptor + 8) as *const u8) != 0;
                 if address != 0 && len != 0 {
-                    ool.push((address, len));
+                    ool.push(OolDescriptor {
+                        descriptor,
+                        address,
+                        len,
+                        deallocate,
+                    });
                 }
             }
             _ => {}
@@ -158,6 +272,40 @@ pub(crate) unsafe fn received_ool_memory(args: &[u64; 16], ret: u64) -> Vec<(u64
         offset += MACH_MSG_DESCRIPTOR_SIZE;
     }
     ool
+}
+
+/// The memory a `mach_msg2_trap` with `args` about to send a message has the kernel deallocate
+/// as it's sent (out-of-line memory with `deallocate` set), as page aligned (address, size).
+///
+/// # Safety
+///
+/// `args` must be those of a `mach_msg2_trap` about to be made, so its message is readable.
+pub(crate) unsafe fn sent_ool_deallocations(args: &[u64; 16]) -> Vec<(u64, u64)> {
+    const PAGE: u64 = 0x4000;
+    let options = args[1];
+    if options & MACH64_SEND_MSG == 0 {
+        return Vec::new();
+    }
+    // A vector's first element is the message, sent from msgv_data.
+    let msg = if options & MACH64_MSG_VECTOR != 0 {
+        std::ptr::read_unaligned(args[0] as *const u64)
+    } else {
+        args[0]
+    };
+    ool_descriptors(msg)
+        .into_iter()
+        .filter(|ool| ool.deallocate)
+        .map(|ool| {
+            let start = ool.address & !(PAGE - 1);
+            (start, (ool.address + ool.len).next_multiple_of(PAGE) - start)
+        })
+        .collect()
+}
+
+/// Whether a `mach_msg2_trap` that sent a message, returning `ret`, sent it: its errors sending
+/// are `MACH_SEND_*` (`0x1000_00xx`), receiving after `MACH_RCV_*` (`0x1000_40xx`).
+pub(crate) fn sent(ret: u64) -> bool {
+    !(0x1000_0000..0x1000_4000).contains(&ret)
 }
 
 /// `vm_region_submap_info_64`, which is packed to 4 bytes.
@@ -196,58 +344,19 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-/// `mach_vm_remap` and `mach_vm_remap_new` (mach_vm.defs): MIG request ids, and their replies'.
-const MACH_VM_REMAP: u32 = 4813;
-const MACH_VM_REMAP_NEW: u32 = 4821;
-const MIG_REPLY_ID_OFFSET: u32 = 100;
-/// Where a remap request's `size` is: after the header, descriptor count, `src_task`'s port
-/// descriptor, NDR record and `target_address` (MIG packs to 4 bytes).
-const REMAP_REQUEST_SIZE_OFFSET: u64 = 24 + 4 + 12 + 8 + 8;
-/// Where a remap reply's return code and `target_address` are: after the header and NDR record.
-const REMAP_REPLY_RET_CODE_OFFSET: u64 = 24 + 8;
-const REMAP_REPLY_ADDRESS_OFFSET: u64 = REMAP_REPLY_RET_CODE_OFFSET + 4;
-
-/// If `args` are those of a `mach_msg2_trap` about to send a (non-vector) `mach_vm_remap` or
-/// `mach_vm_remap_new` request to this task, its size.
-///
-/// # Safety
-///
-/// `args` must be those of a `mach_msg2_trap` about to be made, so its message is readable.
-pub(crate) unsafe fn remap_request_size(args: &[u64; 16]) -> Option<u64> {
-    let options = args[1];
-    if options & MACH64_SEND_MSG == 0 || options & MACH64_MSG_VECTOR != 0 {
-        return None;
-    }
-    // The header is in the registers: the remote port in x3, the id in x4's top half.
-    let remote_port = args[3] as u32;
-    let id = (args[4] >> 32) as u32;
-    let remapping = matches!(id, MACH_VM_REMAP | MACH_VM_REMAP_NEW);
-    if remote_port != nix::libc::mach_task_self() || !remapping {
-        return None;
-    }
-    Some(std::ptr::read_unaligned((args[0] + REMAP_REQUEST_SIZE_OFFSET) as *const u64))
-}
-
-/// If `args` are those of a `mach_msg2_trap` (that sent a [`remap_request_size`] request)
-/// returning `ret` with its successful reply, where it remapped memory to.
-///
-/// # Safety
-///
-/// As [`received_ool_memory`].
-pub(crate) unsafe fn remapped_address(args: &[u64; 16], ret: u64) -> Option<u64> {
-    let options = args[1];
-    if ret != KERN_SUCCESS as u64 || options & MACH64_RCV_MSG == 0 {
-        return None;
-    }
-    let msg = args[0];
-    let id = std::ptr::read_unaligned((msg + 20) as *const u32);
-    let ret_code = std::ptr::read_unaligned((msg + REMAP_REPLY_RET_CODE_OFFSET) as *const i32);
-    let replied = matches!(
-        id.checked_sub(MIG_REPLY_ID_OFFSET),
-        Some(MACH_VM_REMAP | MACH_VM_REMAP_NEW)
-    );
-    (replied && ret_code == KERN_SUCCESS)
-        .then(|| std::ptr::read_unaligned((msg + REMAP_REPLY_ADDRESS_OFFSET) as *const u64))
+/// Reads host memory at `addr` into `buf`, if it's all readable.
+pub(crate) fn read_host(addr: u64, buf: &mut [u8]) -> bool {
+    let mut read = 0;
+    let kr = unsafe {
+        mach_vm_read_overwrite(
+            nix::libc::mach_task_self(),
+            addr,
+            buf.len() as u64,
+            buf.as_mut_ptr() as u64,
+            &mut read,
+        )
+    };
+    kr == KERN_SUCCESS && read == buf.len() as u64
 }
 
 /// The host region at or after `addr`: its start, size and what it is, for diagnostics.

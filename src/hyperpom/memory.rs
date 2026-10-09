@@ -1273,6 +1273,8 @@ pub struct PageTableManager {
     /// Whether any 1:1 range was ever shadowed and refreshed (see [`Self::map_1to1_shadowed`]), to
     /// skip looking for them otherwise.
     shadowed: bool,
+    /// Whether any 1:1 range was ever shadowed, to skip looking for shadows otherwise.
+    any_shadows: bool,
     /// Whether descriptors have been removed or replaced since the TLBs were last invalidated.
     tlb_stale: bool,
 }
@@ -1444,6 +1446,7 @@ impl PageTableManager {
             write_protected: BTreeSet::new(),
             write_protecting: false,
             shadowed: false,
+            any_shadows: false,
             tlb_stale: false,
         })
     }
@@ -1581,14 +1584,31 @@ impl PageTableManager {
             },
         );
         self.shadowed |= refreshed;
+        self.any_shadows = true;
         Ok(())
     }
 
+    /// Where the guest's view of 1:1 memory at guest virtual address `addr` is on the host: its
+    /// shadow, if it has one, or `addr`.
+    fn guest_view(&self, addr: u64) -> u64 {
+        let Some((start, region)) = self.region_at(addr & !(VIRT_PAGE_SIZE as u64 - 1)) else {
+            return addr;
+        };
+        let Backing::OneToOne { paddr } = region.backing else {
+            return addr;
+        };
+        let page = addr & !(VIRT_PAGE_SIZE as u64 - 1);
+        self.shadow_of(paddr + (page - start))
+            .map_or(addr, |shadow| shadow + (addr - page))
+    }
+
     /// Copies the host memory of every shadowed 1:1 range (see [`Self::map_1to1_shadowed`]) into
-    /// its shadow, so the guest sees what's changed there since.
-    pub fn refresh_shadows(&mut self) {
+    /// its shadow, so the guest sees what's changed there since. Returns the host pages that
+    /// changed, as (address, size).
+    pub fn refresh_shadows(&mut self) -> Vec<(u64, u64)> {
+        let mut changed = Vec::new();
         if !self.shadowed {
-            return;
+            return changed;
         }
         for range in self.one_to_one.values() {
             let Some(shadow) = range.shadow.filter(|_| range.refreshed) else {
@@ -1599,15 +1619,39 @@ impl PageTableManager {
                     continue;
                 }
                 let offset = page as u64 * HOST_PAGE_SIZE;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        (range.host_addr + offset) as *const u8,
-                        (shadow + offset) as *mut u8,
-                        HOST_PAGE_SIZE as usize,
+                // SAFETY: both are mapped for the whole page: the host memory the range is of,
+                // and its shadow.
+                let (host, copy) = unsafe {
+                    (
+                        std::slice::from_raw_parts(
+                            (range.host_addr + offset) as *const u8,
+                            HOST_PAGE_SIZE as usize,
+                        ),
+                        std::slice::from_raw_parts_mut(
+                            (shadow + offset) as *mut u8,
+                            HOST_PAGE_SIZE as usize,
+                        ),
                     )
                 };
+                if host != copy {
+                    copy.copy_from_slice(host);
+                    changed.push((range.host_addr + offset, HOST_PAGE_SIZE));
+                }
             }
         }
+        changed
+    }
+
+    /// Where the guest's view of the 1:1 page at guest physical address `paddr` is, if it's
+    /// shadowed (see [`Self::map_1to1_shadowed`]): in its shadow.
+    fn shadow_of(&self, paddr: u64) -> Option<u64> {
+        if !self.any_shadows {
+            return None;
+        }
+        let (&range_paddr, range) = self.one_to_one.range(..=paddr).next_back()?;
+        let offset = paddr - range_paddr;
+        (offset < range.pages.len() as u64 * HOST_PAGE_SIZE)
+            .then_some(range.shadow? + offset)
     }
 
     /// The host ranges of the 1:1 mappings, as `(host address, size)`.
@@ -1750,7 +1794,8 @@ impl PageTableManager {
                 let backing = range.backing() + run_offset;
                 let size = (page - run_start) * HOST_PAGE_SIZE as usize;
                 if range.shadow.is_some() {
-                    hv_map(backing, paddr + run_offset, size, SHADOW_PERMS)?;
+                    let perms = if range.writable { av::MemPerms::RWX } else { SHADOW_PERMS };
+                    hv_map(backing, paddr + run_offset, size, perms)?;
                 } else {
                     hv_map_1to1(backing, paddr + run_offset, size, range.writable)?;
                 }
@@ -2202,7 +2247,12 @@ impl PageTableManager {
             .region_at(page_addr)
             .ok_or(MemoryError::UnallocatedMemoryAccess(addr))?;
         let (paddr, host_addr) = match region.backing {
-            Backing::OneToOne { paddr } => (paddr + (page_addr - start), page_addr as *const u8),
+            Backing::OneToOne { paddr } => {
+                let paddr = paddr + (page_addr - start);
+                // What the guest sees, which for a shadowed range is its shadow.
+                let host = self.shadow_of(paddr).unwrap_or(page_addr);
+                (paddr, host as *const u8)
+            }
             Backing::Slab => {
                 let page = &self.slab_pages[&page_addr];
                 (page.guest_addr, page.host_addr)
@@ -2436,15 +2486,23 @@ impl VirtMemAllocator {
 
     /// Saves a host page's contents for the current interval, unless already saved.
     fn save_page(&mut self, host_page: u64) {
+        if self.memory_intervals.is_empty() {
+            return;
+        }
         // Saved as the guest would see it, and has from then on: the shared cache's pointers
         // rebased.
         crate::dyld::rebase_pending(host_page, HOST_PAGE_SIZE);
+        let view = match host_page >> 0x30 {
+            0x0000 => self.lower_table.guest_view(host_page),
+            _ => self.upper_table.guest_view(host_page),
+        };
         let Some(interval) = self.memory_intervals.last_mut() else {
             return;
         };
         interval.undo.entry(host_page).or_insert_with(|| {
-            // SAFETY: 1:1 mapped host memory, which the guest isn't running to change.
-            unsafe { std::slice::from_raw_parts(host_page as *const u8, HOST_PAGE_SIZE as usize) }
+            // SAFETY: 1:1 mapped host memory (or its shadow), which the guest isn't running to
+            // change.
+            unsafe { std::slice::from_raw_parts(view as *const u8, HOST_PAGE_SIZE as usize) }
                 .into()
         });
     }
@@ -2500,11 +2558,16 @@ impl VirtMemAllocator {
                 {
                     continue;
                 }
-                // SAFETY: 1:1 mapped host memory, which the guest isn't running to change.
+                let view = match host_page >> 0x30 {
+                    0x0000 => self.lower_table.guest_view(host_page),
+                    _ => self.upper_table.guest_view(host_page),
+                };
+                // SAFETY: 1:1 mapped host memory (or its shadow), which the guest isn't running
+                // to change.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         contents.as_ptr(),
-                        host_page as *mut u8,
+                        view as *mut u8,
                         HOST_PAGE_SIZE as usize,
                     )
                 };
@@ -2845,9 +2908,10 @@ impl VirtMemAllocator {
     }
 
     /// See [`PageTableManager::refresh_shadows`].
-    pub fn refresh_shadows(&mut self) {
-        self.lower_table.refresh_shadows();
-        self.upper_table.refresh_shadows();
+    pub fn refresh_shadows(&mut self) -> Vec<(u64, u64)> {
+        let mut changed = self.lower_table.refresh_shadows();
+        changed.extend(self.upper_table.refresh_shadows());
+        changed
     }
 
     /// Forgets the 1:1 mappings of host memory a fork's child didn't inherit (e.g.

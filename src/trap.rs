@@ -30,7 +30,7 @@ pub(crate) const SVC_ESR: u64 = 0x5600_0080;
 const PAGE_ALIGN: u64 = 0x4000;
 // macOS 27 reserves 0x1_8000_0000..~0x70_0000_0000 in every process (shared region).
 pub(crate) const FIXED_MAP_BASE: u64 = 0x80_0000_0000;
-pub(crate) const FIXED_MAP_SIZE: u64 = 0x1_0000_0000;
+pub(crate) const FIXED_MAP_SIZE: u64 = 0x10_0000_0000;
 // Guest memory is mapped into the VM as RWX regardless of host protections. A page the host
 // has mapped executable is typed XNU_USER_EXEC by SPTM, and handing one to hv_vm_map panics the
 // kernel (VIOLATION_ILLEGAL_MAPPING_TYPE). The host never executes guest memory, so drop
@@ -38,6 +38,10 @@ pub(crate) const FIXED_MAP_SIZE: u64 = 0x1_0000_0000;
 const PROT_EXEC: u64 = nix::libc::PROT_EXEC as u64;
 
 const MACH_MSG_TYPE_MOVE_SEND: u8 = 17;
+const VM_FLAGS_ANYWHERE: i32 = 0x1;
+/// `mach_vm_remap` and `mach_vm_remap_new`'s MIG request ids (mach_vm.defs).
+const MACH_VM_REMAP: u64 = 4813;
+const MACH_VM_REMAP_NEW: u64 = 4821;
 
 static FIXED_MAP_POOL: OnceLock<std::result::Result<(), i32>> = OnceLock::new();
 
@@ -255,10 +259,6 @@ pub fn forward_syscall(num: u64, args: &[u64; 16]) -> (u64, u64, u64) {
     let cflags: u64;
 
     trace!("Forwarding syscall 0x{:x}(0x{:x?})", num, args);
-    // SAFETY: the guest is about to send the message.
-    let remap_size = (num == syscalls::TRAP_mach_msg2)
-        .then(|| unsafe { crate::mach::remap_request_size(args) })
-        .flatten();
     // The kernel may read the shared cache pages they point to.
     crate::dyld::rebase_pending_args(args);
     unsafe {
@@ -289,15 +289,7 @@ pub fn forward_syscall(num: u64, args: &[u64; 16]) -> (u64, u64, u64) {
     }
 
     if num == syscalls::TRAP_mach_msg2 {
-        // Remapping memory over the guest's replaces what the VM has there.
         // SAFETY: the kernel just read (and wrote) the message.
-        if let (Some(size), Some(addr)) = (remap_size, unsafe {
-            crate::mach::remapped_address(args, ret0)
-        }) {
-            trace!("1:1 map of {:x} {:x} due to mach_vm_remap", addr, size);
-            crate::vm::map_before_next_run(addr, size);
-        }
-        // SAFETY: as above.
         for (addr, size) in unsafe { crate::mach::received_ool_memory(args, ret0) } {
             trace!("1:1 map of {:x} {:x} due to out-of-line mach_msg2 memory", addr, size);
             crate::vm::map_before_next_run(addr, size);
@@ -345,6 +337,16 @@ pub struct GuestMemoryChanges {
     /// Memory written (as address and length) that the syscall's arguments don't necessarily
     /// point to, e.g. kevents delivered onto a workqueue thread's stack.
     pub writes: Vec<(u64, u64)>,
+    /// Host memory (as address and size) the kernel mapped for the guest without it allocating it
+    /// through appbox, e.g. out-of-line message memory, memory objects it mapped, or memory found
+    /// as it faulted on it (see [`crate::guest::GuestBuilder::report_host_mappings`]). Its contents
+    /// can be read with [`crate::guest::ThreadCx::read_host_memory`], and put back with
+    /// [`crate::guest::ThreadCx::map_guest_memory`]. With its contents as the guest first saw it.
+    pub host_mappings: Vec<(u64, Vec<u8>)>,
+    /// Guest memory (as address and size) the kernel deallocated on the guest's behalf, e.g.
+    /// out-of-line memory it sent with `deallocate` set, which
+    /// [`crate::guest::ThreadCx::deallocate_guest_memory`] does again.
+    pub deallocations: Vec<(u64, u64)>,
 }
 
 pub(crate) const NSIG: usize = 32;
@@ -489,7 +491,9 @@ impl DefaultTrapHandler {
 
     /// The changes this handler has made to guest memory itself since last asked.
     pub fn take_guest_memory_changes(&mut self) -> GuestMemoryChanges {
-        std::mem::take(&mut self.guest_memory_changes)
+        let mut changes = std::mem::take(&mut self.guest_memory_changes);
+        changes.host_mappings = crate::vm::take_host_mappings();
+        changes
     }
 
     pub(crate) fn note_guest_write(&mut self, addr: u64, len: u64) {
@@ -702,6 +706,51 @@ impl DefaultTrapHandler {
         self.record_mapping(addr, size as usize);
         self.guest_memory_changes.allocations.push((addr, size));
         Ok(addr)
+    }
+
+    /// Maps `contents` at `addr` (host page aligned) as guest memory, replacing what was there:
+    /// memory the kernel mapped for the guest when it was recorded (see
+    /// [`GuestMemoryChanges::host_mappings`]), which nothing maps when it's replayed.
+    pub fn map_guest_memory(
+        &mut self,
+        vma: &mut VirtMemAllocator,
+        addr: u64,
+        contents: &[u8],
+    ) -> Result<()> {
+        let size = Self::align_size(contents.len() as u64);
+        // Over the guest's memory, or none, never the host's (e.g. a replay's own).
+        let guests = vma.one_to_one_host_pages(addr, size as usize);
+        let mut at = addr;
+        while at < addr + size {
+            let next = (at + PAGE_ALIGN).min(addr + size);
+            anyhow::ensure!(
+                guests.contains(&at) || crate::layout::free_for_guest(at, next - at),
+                "can't map guest memory at {addr:#x}+{size:#x}: the host has {at:#x} ({:x?}; see \
+                 guest::LowReservation)",
+                crate::mach::region_info(at)
+            );
+            at = next;
+        }
+        self.journal_removing(vma, addr, size);
+        let mut allocated = addr;
+        let kr = unsafe {
+            mach_vm_allocate(
+                nix::libc::mach_task_self(),
+                &mut allocated,
+                size,
+                VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            )
+        };
+        anyhow::ensure!(
+            kr == KERN_SUCCESS as i32,
+            "mapping {size:#x} bytes of guest memory at {addr:#x}: kern_return_t={kr}"
+        );
+        unsafe {
+            std::ptr::copy_nonoverlapping(contents.as_ptr(), addr as *mut u8, contents.len())
+        };
+        vma.map_1to1(addr, size as usize, av::MemPerms::RWX)?;
+        self.record_mapping(addr, size as usize);
+        Ok(())
     }
 
     /// Takes the current thread (which blocked, parked or exited: `from`, unless it exited) off
@@ -1012,6 +1061,111 @@ impl DefaultTrapHandler {
         Ok(())
     }
 
+    /// Makes the `mach_vm_remap` (or `mach_vm_remap_new`, per `msgh_id`) request into this task
+    /// at `request`, and writes its reply over it. Returns its return code and the reply's size.
+    ///
+    /// # Safety
+    ///
+    /// `request` must be the guest's (readable, writable) message.
+    unsafe fn remap(
+        &mut self,
+        vma: &mut VirtMemAllocator,
+        loader: &Loader,
+        request: u64,
+        msgh_id: u64,
+    ) -> Result<(i32, usize)> {
+        // mach_vm_remap(target_task, inout target_address, size, mask, flags, src_task,
+        // src_address, copy, out cur_protection, out max_protection, inheritance), and
+        // mach_vm_remap_new, whose protections are inout: after the header, descriptor count,
+        // src_task's port descriptor and NDR record (MIG packs to 4 bytes).
+        let read_u64 = |offset: u64| std::ptr::read_unaligned((request + offset) as *const u64);
+        let read_i32 = |offset: u64| std::ptr::read_unaligned((request + offset) as *const i32);
+        let new = msgh_id == MACH_VM_REMAP_NEW;
+        let src_task = read_i32(28) as u32;
+        let (target, size, mask, flags) = (read_u64(48), read_u64(56), read_u64(64), read_i32(72));
+        let (src_address, copy) = (read_u64(76), read_i32(84));
+        let (mut cur, mut max, inheritance) = if new {
+            (read_i32(88), read_i32(92), read_i32(96))
+        } else {
+            (0, 0, read_i32(88))
+        };
+        let size = Self::align_size(size);
+        let mut addr = target;
+        let mut flags = flags;
+        let mut released = None;
+        if flags & VM_FLAGS_ANYWHERE != 0 {
+            addr = self.reserve_fixed_address(size, Some(mask));
+            self.release_fixed_map_range(addr, size)?;
+            flags &= !VM_FLAGS_ANYWHERE;
+            released = Some(addr);
+        } else if flags & VM_FLAGS_OVERWRITE != 0 {
+            self.journal_removing(vma, addr, size);
+        }
+        let kr = crate::mach::mach_vm_remap(
+            nix::libc::mach_task_self(),
+            &mut addr,
+            size,
+            mask,
+            flags,
+            src_task,
+            src_address,
+            copy,
+            &mut cur,
+            &mut max,
+            inheritance as u32,
+        );
+        if kr != KERN_SUCCESS as i32 {
+            if let Some(addr) = released {
+                self.restore_fixed_map_range(addr, size)?;
+            }
+            let reply = request as *mut MigReplyError;
+            let mut error = std::ptr::read_unaligned(reply);
+            error.ret_code = kr as u32;
+            std::ptr::write_unaligned(reply, error);
+            return Ok((kr, std::mem::size_of::<MigReplyError>()));
+        }
+        loader.leak_mappings_overlapping(addr, size);
+        crate::vm::map_host_range(vma, addr, addr + size);
+        self.record_mapping(addr, size as usize);
+        // The reply: the header, NDR record and return code, then target_address,
+        // cur_protection and max_protection.
+        std::ptr::write_unaligned((request + 32) as *mut i32, KERN_SUCCESS as i32);
+        std::ptr::write_unaligned((request + 36) as *mut u64, addr);
+        std::ptr::write_unaligned((request + 44) as *mut i32, cur);
+        std::ptr::write_unaligned((request + 48) as *mut i32, max);
+        Ok((KERN_SUCCESS as i32, 52))
+    }
+
+    /// Takes out of the VM out-of-line memory a message the guest sent had the kernel deallocate
+    /// (see [`crate::mach::sent_ool_deallocations`]), as for `mach_vm_deallocate`.
+    fn forget_sent_memory(
+        &mut self,
+        vma: &mut VirtMemAllocator,
+        loader: &Loader,
+        deallocations: &[(u64, u64)],
+    ) -> Result<()> {
+        for &(addr, size) in deallocations {
+            trace!("1:1 unmap of {:x} {:x}, sent out of line and deallocated", addr, size);
+            self.unmap_from_vm(vma, loader, addr, size)?;
+            self.guest_memory_changes.deallocations.push((addr, size));
+        }
+        Ok(())
+    }
+
+    /// Deallocates guest memory at `addr..addr + size` (host page aligned), as the kernel did on
+    /// the guest's behalf when it was recorded (see [`GuestMemoryChanges::deallocations`]).
+    pub fn deallocate_guest_memory(
+        &mut self,
+        vma: &mut VirtMemAllocator,
+        loader: &Loader,
+        addr: u64,
+        size: u64,
+    ) -> Result<()> {
+        self.journal_removing(vma, addr, size);
+        unsafe { mach_vm_deallocate(nix::libc::mach_task_self(), addr, size) };
+        self.unmap_from_vm(vma, loader, addr, size)
+    }
+
     /// Journals what a syscall about to be forwarded will remove, for checkpoints to undo.
     fn journal_before_forwarding(&mut self, vma: &VirtMemAllocator, num: u64, args: &[u64; 16]) {
         let task_self = unsafe { nix::libc::mach_task_self() } as u64;
@@ -1075,6 +1229,14 @@ impl DefaultTrapHandler {
         // What the arguments point to in the shared cache, which emulating the syscall (as well
         // as the kernel) may read directly.
         crate::dyld::rebase_pending_args(&ctx.args);
+        // Reporting what the guest sees, shadowed host memory is refreshed here rather than as
+        // the guest runs, and what changed reported with this syscall: the guest sees it when the
+        // syscall returns, which is when a replay puts it back.
+        if crate::vm::reporting_host_mappings() {
+            for (addr, len) in vma.refresh_shadows() {
+                self.note_guest_write(addr, len);
+            }
+        }
 
         let num = ctx.num;
         let mut args = ctx.args;
@@ -1568,6 +1730,7 @@ impl DefaultTrapHandler {
                                             &info,
                                         )
                                     });
+                                crate::vm::note_host_mapping(mapped_address, req.size);
                                 // Left out of the VM, as memory the guest can't touch.
                                 if let Err(e) = mapped {
                                     debug!(
@@ -1583,6 +1746,25 @@ impl DefaultTrapHandler {
                             ret0 = KERN_SUCCESS;
                         }
                         std::ptr::write_unaligned(reply_ptr, reply);
+                        handled = true;
+                    },
+                    // mach_vm_remap and mach_vm_remap_new, into this task: made here, as for
+                    // mach_vm_map (its reply port isn't real when replaying), and "anywhere"
+                    // placed in the pool, rather than wherever the kernel likes (which depends on
+                    // what else the host process has, so a replay's couldn't put it back).
+                    MACH_VM_REMAP | MACH_VM_REMAP_NEW
+                        if args[3] & 0xffff_ffff
+                            == unsafe { nix::libc::mach_task_self() } as u64 =>
+                    unsafe {
+                        let (_, reply_size) = self.remap(vma, loader, args[0], msgh_id)?;
+                        let reply = args[0] as *mut MachMsgHeader;
+                        let mut head = std::ptr::read_unaligned(reply);
+                        head.msgh_bits = 0x1200;
+                        head.msgh_size = reply_size as u32;
+                        head.msgh_remote_port = 0;
+                        head.msgh_id += 100;
+                        std::ptr::write_unaligned(reply, head);
+                        ret0 = KERN_SUCCESS;
                         handled = true;
                     },
                     8000 => {
@@ -1637,8 +1819,18 @@ impl DefaultTrapHandler {
             _ => {}
         }
 
+        // Out-of-line memory a message sent has the kernel deallocate (see `forget_sent_memory`).
+        let sent_deallocations = if !handled && num == syscalls::TRAP_mach_msg2 {
+            // SAFETY: the guest is about to send the message.
+            unsafe { crate::mach::sent_ool_deallocations(&args) }
+        } else {
+            Vec::new()
+        };
         if !handled && self.checkpointing() {
             self.journal_before_forwarding(vma, num, &args);
+            for &(addr, size) in &sent_deallocations {
+                self.journal_removing(vma, addr, size);
+            }
         }
         if !handled {
             // The VM side of (un)mapping below has to follow its host side immediately.
@@ -1665,9 +1857,15 @@ impl DefaultTrapHandler {
                         self.journal_opened(crate::fds::created_fds(vma, num, &args, ret));
                     }
                     self.fds.track(vma, num, &args, ret);
+                    if crate::mach::sent(ret.0) {
+                        self.forget_sent_memory(vma, loader, &sent_deallocations)?;
+                    }
                     (ret0, ret1, cflags) = ret;
                 }
                 Forwarded::Blocked => {
+                    // Blocked receiving the reply, so sent. (If it was sending, and fails, the
+                    // memory's still there, and mapped again as the guest faults on it.)
+                    self.forget_sent_memory(vma, loader, &sent_deallocations)?;
                     self.fds.blocked(id, num, &args);
                     return self.schedule(vcpu, vma, Some(id));
                 }

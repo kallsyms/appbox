@@ -131,6 +131,37 @@ So it's left as is. Ways out, none worth it for a message:
   list, and mapping over an existing 1:1 range retires the old pages first. The VM's default
   IPA space is only 64 GiB, which a replay remapping the 24 GiB heap a few times exhausts.
 
+### Memory the kernel maps for the guest
+
+Not all of the guest's memory comes from syscalls appbox handles. The kernel maps some on its
+own: out-of-line memory in messages it receives, IOKit and graphics buffers, and shared memory
+a daemon maps into the task itself (coreservicesd does, given the task's port). appbox finds
+those as the guest faults on them: a translation fault on an address the host has mapped maps
+it into the VM (`VmManager::map_host_memory_on_fault`), however `hv_vm_map` will take it
+(`vm::map_host_region`):
+- Shared memory directly, or, if its maximum protection doesn't allow writing (which `hv_vm_map`
+  refuses even read-only), as a copy refreshed before the guest runs.
+- Private memory as private copies made as it's touched.
+- Anything that might be typed executable by SPTM (which panics the kernel if handed to
+  `hv_vm_map`) as a copy too.
+
+For record/replay, where it lands has to be the same in the replaying process, whose own memory
+is laid out differently. So appbox places what it can:
+- `mach_vm_map` of a memory object and `mach_vm_remap` into the task are made by appbox, at an
+  address in its pool, with the reply written by appbox (the reply port isn't real when
+  replaying).
+- Out-of-line memory received is moved (`mach::relocate_kernel_memory`) into a region reserved at
+  `0xa0_0000_0000` in every appbox process, and the message's descriptor patched, before the
+  guest reads it.
+- Memory a daemon maps into the task, or IOKit as a side effect, can't be moved: the guest gets
+  its address from the reply. The kernel puts it in the lowest hole that fits, so the free low
+  address space is reserved from the start (`LowReservation`): replaying keeps it, so its own
+  allocations go elsewhere.
+
+When recording, `GuestMemoryChanges::host_mappings` reports each, with its contents as the guest
+first saw it, and replay maps those at the same place (`ThreadCx::map_guest_memory`), or when
+the guest faults on it, if it did before the event that recorded it.
+
 ### Host descriptors out of the guest's way
 
 Guest and host share one fd table, and guest fds are forwarded by number. So appbox's own

@@ -33,6 +33,7 @@ use crate::hyperpom::crash::ExitKind;
 pub use crate::symbols::Symbolication;
 pub use crate::threading::ThreadingModel;
 pub use crate::threads::{Registers, ThreadId, ThreadSwitch};
+pub use crate::layout::LowReservation;
 pub use crate::trap::{forward_syscall, GuestMemoryChanges};
 use crate::trap::DefaultTrapHandler;
 pub use crate::vm::{WatchKind, Watchpoint};
@@ -70,6 +71,8 @@ impl Program {
 /// `com.apple.security.get-task-allow` entitlements.
 pub fn prepare() -> Result<Option<Program>> {
     crate::respawn::respawn()?;
+    crate::mach::reserve_kernel_memory_region();
+    crate::layout::reserve_low_at_start();
     Ok(crate::respawn::spawned_guest()?.map(|request| Program {
         path: request.path,
         argv: request.argv,
@@ -460,6 +463,8 @@ pub struct GuestBuilder {
     count_instructions: bool,
     catch_host_signals: bool,
     signal_seed: Option<u64>,
+    report_host_mappings: bool,
+    map_host_memory_on_fault: bool,
 }
 
 impl GuestBuilder {
@@ -496,6 +501,23 @@ impl GuestBuilder {
         self
     }
 
+    /// Reports host memory the kernel maps for the guest without it allocating it through appbox
+    /// in [`GuestMemoryChanges::host_mappings`] (off by default, as it's only kept until taken),
+    /// e.g. to record it.
+    pub fn report_host_mappings(mut self, report: bool) -> Self {
+        self.report_host_mappings = report;
+        self
+    }
+
+    /// Whether host memory the guest faults on that appbox didn't map for it (e.g. what the kernel
+    /// mapped for it as it handled a message) is mapped into the VM, if the host has it, for the
+    /// guest to carry on (on by default). Off, e.g. replaying a recording, where nothing the host
+    /// has there is the guest's, the guest takes the fault.
+    pub fn map_host_memory_on_fault(mut self, map: bool) -> Self {
+        self.map_host_memory_on_fault = map;
+        self
+    }
+
     /// Seeds the secrets sigreturn tokens are made with (random by default), which delivering a
     /// signal puts in a register: the same seed and deliveries give the same tokens, e.g. to
     /// replay a recording.
@@ -505,8 +527,11 @@ impl GuestBuilder {
     }
 
     pub fn build(self) -> Result<Guest> {
+        crate::layout::release_low_at_start();
         let mut handler = DefaultTrapHandler::new(self.threading)?;
         handler.catch_host_signals = self.catch_host_signals;
+        crate::vm::report_host_mappings(self.report_host_mappings);
+        crate::vm::map_host_memory_on_fault(self.map_host_memory_on_fault);
         if let Some(seed) = self.signal_seed {
             handler.token_secrets = crate::signals::TokenSecrets::new(seed);
         }
@@ -591,6 +616,8 @@ impl Guest {
             count_instructions: false,
             catch_host_signals: true,
             signal_seed: None,
+            report_host_mappings: false,
+            map_host_memory_on_fault: true,
         }
     }
 

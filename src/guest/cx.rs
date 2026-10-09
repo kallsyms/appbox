@@ -108,9 +108,36 @@ impl ThreadCx<'_> {
     }
 
     /// Memory appbox allocated or wrote on the guest's behalf since last asked, beyond what
-    /// syscalls' arguments point to (e.g. workqueue threads' stacks).
+    /// syscalls' arguments point to (e.g. workqueue threads' stacks), and host memory the kernel
+    /// mapped for it.
     pub fn take_guest_memory_changes(&mut self) -> GuestMemoryChanges {
         self.handler().take_guest_memory_changes()
+    }
+
+    /// Reads host memory at `addr`, e.g. what [`GuestMemoryChanges::host_mappings`] reports
+    /// (which may not be in the VM yet). Fails if it isn't all readable.
+    pub fn read_host_memory(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        let mut contents = vec![0; len];
+        anyhow::ensure!(
+            crate::mach::read_host(addr, &mut contents),
+            "host memory {addr:#x}+{len:#x} isn't readable"
+        );
+        Ok(contents)
+    }
+
+    /// Deallocates guest memory at `addr..addr + size` (host page aligned), e.g. what
+    /// [`GuestMemoryChanges::deallocations`] reported when recording.
+    pub fn deallocate_guest_memory(&mut self, addr: u64, size: u64) -> Result<()> {
+        let loader = self.loader;
+        self.handler()
+            .deallocate_guest_memory(&mut self.vm.vma(), loader, addr, size)
+    }
+
+    /// Maps `contents` at `addr` (host page aligned) as guest memory, replacing what was there,
+    /// e.g. to put back what [`GuestMemoryChanges::host_mappings`] reported when recording.
+    pub fn map_guest_memory(&mut self, addr: u64, contents: &[u8]) -> Result<()> {
+        self.handler()
+            .map_guest_memory(&mut self.vm.vma(), addr, contents)
     }
 
     /// Stops threads with [`super::Stop::Breakpoint`] whenever they're about to execute `addr`:

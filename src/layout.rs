@@ -244,3 +244,149 @@ mod tests {
         assert!(macos_major_version().is_some_and(|major| major >= 13));
     }
 }
+
+/// The VM tag of [`LowReservation`]'s placeholders (`VM_MEMORY_APPLICATION_SPECIFIC_16`), by
+/// which [`crate::guest::ThreadCx::map_guest_memory`] knows it may map over them.
+pub(crate) const PLACEHOLDER_TAG: u32 = 255;
+const VM_FLAGS_ANYWHERE: i32 = 0x1;
+const fn vm_make_tag(tag: u32) -> i32 {
+    (tag << 24) as i32
+}
+
+/// Where the kernel puts memory wherever it likes (e.g. out-of-line message memory) in a process
+/// like appbox's: below the range macOS reserves in every process, which goes up to about here.
+const LOW_START: u64 = 4 * GIB;
+const LOW_END: u64 = 0x70_0000_0000;
+
+/// Free address space below the range the guest's own allocations go in, held so that the host
+/// process's allocations go elsewhere, e.g. for replaying a recording, whose memory the kernel
+/// mapped at addresses it chose (see [`crate::guest::GuestMemoryChanges::host_mappings`]), which
+/// the replaying process may otherwise have used for itself (say, for the recording).
+///
+/// Taken before anything else is allocated, then cut down with [`Self::keep_only`] to what's
+/// needed.
+pub struct LowReservation {
+    placeholders: Vec<(u64, u64)>,
+}
+
+/// The [`LowReservation`] taken as the process started (see [`crate::guest::prepare`]), until
+/// taken (or the guest is built).
+static AT_START: std::sync::Mutex<Option<LowReservation>> = std::sync::Mutex::new(None);
+
+/// Takes a [`LowReservation`] for [`LowReservation::take`], as early as the process can: while
+/// what it has mapped is the same whatever it then does (e.g. recording or replaying).
+pub(crate) fn reserve_low_at_start() {
+    *AT_START.lock().unwrap_or_else(|e| e.into_inner()) = Some(LowReservation::new());
+}
+
+/// Gives back the reservation [`reserve_low_at_start`] took, unless taken: a guest is about to run.
+pub(crate) fn release_low_at_start() {
+    if let Some(reservation) = AT_START.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        reservation.keep_only(&[]);
+    }
+}
+
+impl LowReservation {
+    /// The reservation [`crate::guest::prepare`] took, as the process started, if it's still
+    /// held: what the process mapped then is the same whatever it then does, so the free space it
+    /// holds is the same as when recording. Building a guest gives it back unless taken.
+    pub fn take() -> Option<Self> {
+        AT_START.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Holds all the free address space from 4 GiB up to the range macOS reserves, with
+    /// placeholders mapping nothing.
+    pub fn new() -> Self {
+        let task = unsafe { nix::libc::mach_task_self() };
+        let mut placeholders = Vec::new();
+        let mut at = LOW_START;
+        while at < LOW_END {
+            let (start, size) = match crate::mach::region_info(at) {
+                Some((start, size, _)) => (start, size),
+                None => (LOW_END, 0),
+            };
+            // A hole from `at` to the next region.
+            let hole_end = start.min(LOW_END);
+            if hole_end > at {
+                let mut addr = at;
+                let kr = unsafe {
+                    mach_vm_allocate(
+                        task,
+                        &mut addr,
+                        hole_end - at,
+                        VM_FLAGS_FIXED | vm_make_tag(PLACEHOLDER_TAG),
+                    )
+                };
+                if kr == KERN_SUCCESS {
+                    placeholders.push((at, hole_end - at));
+                }
+            }
+            if size == 0 {
+                break;
+            }
+            at = at.max(start + size);
+        }
+        debug!(
+            "reserved {:#x} bytes below the guest's allocations",
+            placeholders.iter().map(|&(_, size)| size).sum::<u64>()
+        );
+        Self { placeholders }
+    }
+
+    /// Gives back all of the reservation but the host pages in `ranges` (as address, size),
+    /// which stay held (for [`crate::guest::ThreadCx::map_guest_memory`] to map over).
+    pub fn keep_only(self, ranges: &[(u64, u64)]) {
+        const PAGE: u64 = 0x4000;
+        let mut keep: Vec<(u64, u64)> = ranges
+            .iter()
+            .map(|&(addr, size)| {
+                let start = addr & !(PAGE - 1);
+                (start, (addr + size).next_multiple_of(PAGE))
+            })
+            .collect();
+        keep.sort();
+        let task = unsafe { nix::libc::mach_task_self() };
+        for (start, size) in self.placeholders {
+            let end = start + size;
+            let mut at = start;
+            for &(keep_start, keep_end) in &keep {
+                if keep_end <= at || keep_start >= end {
+                    continue;
+                }
+                if keep_start > at {
+                    unsafe { mach_vm_deallocate(task, at, keep_start - at) };
+                }
+                at = at.max(keep_end.min(end));
+            }
+            if at < end {
+                unsafe { mach_vm_deallocate(task, at, end - at) };
+            }
+        }
+    }
+}
+
+impl Default for LowReservation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether host memory in `addr..addr + size` is free, or only [`LowReservation`]'s
+/// placeholders, so mapping the guest's memory there takes nothing of the host's.
+pub(crate) fn free_for_guest(addr: u64, size: u64) -> bool {
+    let end = addr + size;
+    let mut at = addr;
+    while at < end {
+        match crate::mach::region_info(at) {
+            Some((start, region_size, info)) if start < end => {
+                if info.user_tag != PLACEHOLDER_TAG {
+                    return false;
+                }
+                at = start + region_size;
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+

@@ -88,6 +88,53 @@ static HAS_UNMAPPED_HOST_MEMORY: AtomicBool = AtomicBool::new(false);
 /// in the VM already, and the rest is a fault, as it'd natively be.
 static RESERVED_FOR_GUEST: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// Whether [`VmManager::map_host_memory_on_fault`] does (see
+/// [`crate::guest::GuestBuilder::map_host_memory_on_fault`]).
+static MAPPING_HOST_MEMORY_ON_FAULT: AtomicBool = AtomicBool::new(true);
+
+/// Turns [`VmManager::map_host_memory_on_fault`] on or off.
+pub(crate) fn map_host_memory_on_fault(map: bool) {
+    MAPPING_HOST_MEMORY_ON_FAULT.store(map, Ordering::Relaxed);
+}
+
+/// Whether to collect [`HOST_MAPPINGS`] (see [`crate::guest::GuestBuilder::report_host_mappings`]),
+/// which otherwise nobody would take.
+static REPORTING_HOST_MAPPINGS: AtomicBool = AtomicBool::new(false);
+/// Host memory brought into the VM that the guest didn't allocate through appbox, since last
+/// taken (see [`take_host_mappings`]), with its contents as it was brought in.
+static HOST_MAPPINGS: Mutex<Vec<(u64, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Starts (or stops) collecting what [`take_host_mappings`] returns.
+pub(crate) fn report_host_mappings(report: bool) {
+    REPORTING_HOST_MAPPINGS.store(report, Ordering::Relaxed);
+}
+
+/// Notes host memory `addr..addr + size` the kernel mapped for the guest without it allocating it
+/// through appbox (e.g. out-of-line message memory, a memory object it mapped, or what it found
+/// by faulting on it), for [`take_host_mappings`].
+pub(crate) fn note_host_mapping(addr: u64, size: u64) {
+    if !reporting_host_mappings() {
+        return;
+    }
+    // As it is now, which is what the guest first sees (later, it may have changed).
+    let mut contents = vec![0; size as usize];
+    for (i, page) in contents.chunks_mut(HOST_PAGE_SIZE as usize).enumerate() {
+        // Pages it can't read (e.g. guard pages) are left zero.
+        crate::mach::read_host(addr + i as u64 * HOST_PAGE_SIZE, page);
+    }
+    lock(&HOST_MAPPINGS).push((addr, contents));
+}
+
+/// Whether [`note_host_mapping`] is collecting what it's told.
+pub(crate) fn reporting_host_mappings() -> bool {
+    REPORTING_HOST_MAPPINGS.load(Ordering::Relaxed)
+}
+
+/// The host memory [`note_host_mapping`] noted since last asked, oldest first, with its contents.
+pub(crate) fn take_host_mappings() -> Vec<(u64, Vec<u8>)> {
+    std::mem::take(&mut *lock(&HOST_MAPPINGS))
+}
+
 /// Notes that appbox has reserved host memory `addr..addr + size` for the guest to map into.
 pub(crate) fn reserved_for_guest(addr: u64, size: u64) {
     lock(&RESERVED_FOR_GUEST).push((addr, size));
@@ -185,6 +232,7 @@ pub(crate) fn lock_unmapped_host_memory() -> MutexGuard<'static, Vec<(u64, u64)>
 
 /// Has host memory at `addr` mapped 1:1 into the VM before any guest thread runs again.
 pub(crate) fn map_before_next_run(addr: u64, size: u64) {
+    note_host_mapping(addr, size);
     lock(&UNMAPPED_HOST_MEMORY).push((addr, size));
     HAS_UNMAPPED_HOST_MEMORY.store(true, Ordering::Release);
 }
@@ -792,7 +840,11 @@ impl VmManager {
             if self.vma().take_caches_stale() {
                 Caches::invalidate(&mut self.vcpu)?;
             }
-            self.vma().refresh_shadows();
+            // Reporting what the guest sees for record/replay, refreshed with each syscall
+            // instead, to report the changes with it (see `DefaultTrapHandler::syscall`).
+            if !reporting_host_mappings() {
+                self.vma().refresh_shadows();
+            }
             // A step can't run a whole exclusive sequence, so steps through one may fail.
             if !self.stepping {
                 self.rewind_exclusive_sequence()?;
@@ -926,6 +978,9 @@ impl VmManager {
     /// another process hands it in a Mach message, IOKit and graphics buffers) is only found
     /// this way, rather than by decoding every call that might map some.
     fn map_host_memory_on_fault(&mut self) -> Result<bool> {
+        if !MAPPING_HOST_MEMORY_ON_FAULT.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let esr = self.vcpu.get_sys_reg(av::SysReg::ESR_EL1)?;
         if !matches!(
             esr >> 26,
@@ -942,6 +997,7 @@ impl VmManager {
             || info.protection == 0
             || APPBOX_OWN_VM_TAGS.contains(&info.user_tag)
             || info.user_tag == VM_MEMORY_STACK
+            || info.user_tag == crate::layout::PLACEHOLDER_TAG
             || lock(&RESERVED_FOR_GUEST)
                 .iter()
                 .any(|&(addr, size)| (addr..addr + size).contains(&far))
@@ -970,6 +1026,7 @@ impl VmManager {
             );
             return Ok(false);
         }
+        note_host_mapping(map_start, len as u64);
         log::debug!(
             "mapped host memory {map_start:#x}+{len:#x} (tag {}, protection {}, share mode {}) \
              the guest faulted on at {far:#x}",
