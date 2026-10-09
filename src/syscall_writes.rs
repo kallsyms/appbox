@@ -24,6 +24,14 @@ const KEVENT_QOS: u64 = 72;
 const POLLFD: u64 = 8;
 const FD_SET: u64 = 128;
 const SIZE_T: u64 = 8;
+const SOCKLEN_T: u64 = 4;
+const GID_T: u64 = 4;
+const SIGSET_T: u64 = 4;
+/// `stack_t`.
+const STACK_T: u64 = 24;
+const UUID_T: u64 = 16;
+/// Two file descriptors.
+const FD_PAIR: u64 = 8;
 const MACH_PORT_NAME: u64 = 4;
 const NATURAL: u64 = 4;
 const OFF_T: u64 = 8;
@@ -36,6 +44,9 @@ const PTHREAD_OBJECT: u64 = 0x40;
 /// `mach_absolute_time` and `mach_continuous_time`'s traps.
 const MACH_ARM_TRAP_ABSTIME: u64 = -3i64 as u64;
 const MACH_ARM_TRAP_CONTTIME: u64 = -4i64 as u64;
+
+/// `madvise` advice that zeroes the range (sys/mman.h).
+const MADV_ZERO: u64 = 11;
 
 const MACH64_SEND_MSG: u64 = 0x1;
 const MACH64_RCV_MSG: u64 = 0x2;
@@ -58,6 +69,8 @@ pub(crate) fn syscall_writes(
             vma.read_qword(addr).unwrap_or(0)
         }
     };
+    // A `socklen_t` the guest passes by reference.
+    let socklen_at = |addr: u64| size_at(addr) & 0xffff_ffff;
     let ranges = match num {
         // Write nothing to guest memory.
         SYS_write
@@ -73,7 +86,6 @@ pub(crate) fn syscall_writes(
         | SYS_access
         | SYS_faccessat
         | SYS_lseek
-        | SYS_madvise
         | SYS_mprotect
         | SYS_issetugid
         | SYS_getpid
@@ -103,6 +115,8 @@ pub(crate) fn syscall_writes(
         | SYS_mmap
         | SYS_munmap
         | SYS_shm_open
+        // pipe() returns its descriptors in registers.
+        | SYS_pipe
         | SYS_sendto
         | SYS_sendto_nocancel
         | TRAP_host_self
@@ -133,6 +147,11 @@ pub(crate) fn syscall_writes(
         | SYS_psynch_rw_wrlock
         | SYS_psynch_rw_unlock => vec![(a(0), PTHREAD_OBJECT)],
 
+        // madvise(addr, len, advice): MADV_ZERO zeroes the range (as malloc relies on), the rest
+        // write nothing (MADV_FREE_REUSABLE and the like let the kernel discard pages, but what
+        // they read as after isn't defined, so nothing relies on it).
+        SYS_madvise if a(2) == MADV_ZERO => vec![(a(0), a(1))],
+        SYS_madvise => vec![],
         // read(fd, buf, nbyte), pread(fd, buf, nbyte, offset)
         SYS_read | SYS_read_nocancel | SYS_pread | SYS_pread_nocancel => vec![(a(1), a(2))],
         // stat64(path, sb), lstat64(path, sb), fstat64(fd, sb)
@@ -156,6 +175,36 @@ pub(crate) fn syscall_writes(
         // sysctl(name, namelen, oldp, oldlenp, newp, newlen),
         // sysctlbyname(name, namelen, oldp, oldlenp, newp, newlen)
         SYS_sysctl | SYS_sysctlbyname => vec![(a(2), size_at(a(3))), (a(3), SIZE_T)],
+        // getfsstat64(buf, bufsize, flags), getfsstat(buf, bufsize, flags),
+        // fsgetpath(buf, bufsize, fsid, objid), fsgetpath_ext(buf, bufsize, fsid, objid, options)
+        SYS_getfsstat64 | SYS_getfsstat | SYS_fsgetpath | SYS_fsgetpath_ext => {
+            vec![(a(0), a(1))]
+        }
+        // getxattr(path, name, value, size, position, options),
+        // fgetxattr(fd, name, value, size, position, options)
+        SYS_getxattr | SYS_fgetxattr => vec![(a(2), a(3))],
+        // listxattr(path, namebuf, size, options), flistxattr(fd, namebuf, size, options)
+        SYS_listxattr | SYS_flistxattr => vec![(a(1), a(2))],
+        // recvfrom(s, buf, len, flags, from, fromlenaddr)
+        SYS_recvfrom | SYS_recvfrom_nocancel => {
+            vec![(a(1), a(2)), (a(4), socklen_at(a(5))), (a(5), SOCKLEN_T)]
+        }
+        // getsockopt(s, level, name, val, avalsize)
+        SYS_getsockopt => vec![(a(3), socklen_at(a(4))), (a(4), SOCKLEN_T)],
+        // getsockname(fd, asa, alen), getpeername(fd, asa, alen)
+        SYS_getsockname | SYS_getpeername => vec![(a(1), socklen_at(a(2))), (a(2), SOCKLEN_T)],
+        // socketpair(domain, type, protocol, rsv)
+        SYS_socketpair => vec![(a(3), FD_PAIR)],
+        // getgroups(gidsetsize, gidset)
+        SYS_getgroups => vec![(a(1), a(0) as u32 as u64 * GID_T)],
+        // gethostuuid(uuid, timeout)
+        SYS_gethostuuid => vec![(a(0), UUID_T)],
+        // sigprocmask(how, set, oset)
+        SYS_sigprocmask => vec![(a(2), SIGSET_T)],
+        // sigpending(set)
+        SYS_sigpending => vec![(a(0), SIGSET_T)],
+        // sigaltstack(ss, oss)
+        SYS_sigaltstack => vec![(a(1), STACK_T)],
         // getentropy(buf, size)
         SYS_getentropy => vec![(a(0), a(1))],
         // gettimeofday(tp, tzp, mach_absolute_time)
@@ -205,16 +254,22 @@ pub(crate) fn syscall_writes(
         TRAP_mk_timer_cancel => vec![(a(1), MACH_ABSOLUTE_TIME)],
         // mach_msg2_trap(data, options, bits and send size, ports, voucher and id, descriptor
         // count and receive name, receive size and priority, timeout): the message received
-        // (out-of-line memory is mapped anew, see `mach::received_ool_memory`). Vectors are
-        // left to explore.
+        // (out-of-line memory is mapped anew, see `mach::received_ool_memory`), or the one sent,
+        // given back. Vectors are left to explore.
         TRAP_mach_msg2 if a(1) & MACH64_MSG_VECTOR == 0 => {
-            if a(1) & MACH64_RCV_MSG != 0 {
-                vec![(a(0), a(6) & 0xffff_ffff)]
+            let mut ranges = if a(1) & MACH64_RCV_MSG != 0 {
+                vec![(a(0), (a(6) & 0xffff_ffff).max(a(2) >> 32))]
             } else if a(1) & MACH64_SEND_MSG != 0 {
-                vec![]
+                // A send that fails once the kernel has the message (e.g. timing out) gives it
+                // back, written over what was sent.
+                vec![(a(0), a(2) >> 32)]
             } else {
                 return None;
+            };
+            if a(1) & MACH64_SEND_MSG != 0 {
+                ranges.extend(request_writes(vma, a(0), a(3) as u32, (a(4) >> 32) as u32));
             }
+            ranges
         }
         _ => return None,
     };
@@ -224,4 +279,65 @@ pub(crate) fn syscall_writes(
             .filter(|&(addr, len)| addr != 0 && len != 0)
             .collect(),
     )
+}
+
+/// MIG `mach_vm` requests that write the memory of the task they're sent to: `mach_vm_copy` and
+/// `mach_vm_read_overwrite`.
+const MACH_VM_COPY: u32 = 4807;
+const MACH_VM_READ_OVERWRITE: u32 = 4808;
+/// Where their requests have what they write, past the header and NDR record: (address, size).
+const MACH_VM_COPY_DEST: u64 = 48;
+const MACH_VM_COPY_SIZE: u64 = 40;
+
+/// IOKit requests (device.defs) whose output the kernel copies to the address the request ends
+/// with, as much as the size after it: `io_connect_method` and `io_connect_async_method`
+/// (`ool_output`), and `io_registry_entry_get_properties_bin_buf` and
+/// `io_registry_entry_get_property_bin_buf` (`buf`).
+const IO_CONNECT_METHOD: u32 = 2865;
+const IO_CONNECT_ASYNC_METHOD: u32 = 2866;
+const IO_REGISTRY_ENTRY_GET_PROPERTIES_BIN_BUF: u32 = 2888;
+const IO_REGISTRY_ENTRY_GET_PROPERTY_BIN_BUF: u32 = 2889;
+/// `mach_msg_header_t`'s `msgh_size`.
+const MSGH_SIZE: u64 = 4;
+/// The header, NDR record, and an address and size at least.
+const MIN_IOKIT_REQUEST: u64 = 48;
+
+/// The guest memory a request (at `request`, with message id `id`) sent to `remote_port` makes
+/// the kernel write: one of the `mach_vm` calls that write the memory of the task it's sent to,
+/// if the port is this task's (the guest's, which shares the host's), or an IOKit call with a
+/// buffer for its output.
+fn request_writes(
+    vma: &VirtMemAllocator,
+    request: u64,
+    remote_port: u32,
+    id: u32,
+) -> Vec<(u64, u64)> {
+    let range = |address_at: u64, size_at: u64| match (
+        vma.read_qword(address_at),
+        vma.read_qword(size_at),
+    ) {
+        (Ok(address), Ok(size)) => vec![(address, size)],
+        _ => vec![],
+    };
+    match id {
+        // mach_vm_copy(target, source_address, size, dest_address),
+        // mach_vm_read_overwrite(target, address, size, data, outsize): the same layout.
+        MACH_VM_COPY | MACH_VM_READ_OVERWRITE
+            if remote_port == unsafe { nix::libc::mach_task_self() } =>
+        {
+            range(request + MACH_VM_COPY_DEST, request + MACH_VM_COPY_SIZE)
+        }
+        IO_CONNECT_METHOD
+        | IO_CONNECT_ASYNC_METHOD
+        | IO_REGISTRY_ENTRY_GET_PROPERTIES_BIN_BUF
+        | IO_REGISTRY_ENTRY_GET_PROPERTY_BIN_BUF => {
+            let size = vma.read_dword(request + MSGH_SIZE).unwrap_or(0) as u64;
+            if size < MIN_IOKIT_REQUEST {
+                return vec![];
+            }
+            let end = request + size;
+            range(end - 16, end - 8)
+        }
+        _ => vec![],
+    }
 }
