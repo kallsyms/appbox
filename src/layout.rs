@@ -111,6 +111,58 @@ fn xzone_entropy(candidate: u64, candidates: u64, random: u64) -> u64 {
     (random & !0xffff_ffff) | low
 }
 
+fn current_xzone_window() -> Result<XzoneWindow> {
+    let macos_major = macos_major_version().context("could not determine macOS version")?;
+    xzone_window(macos_major)
+        .with_context(|| format!("guest malloc placement unknown for macOS {}", macos_major))
+}
+
+/// The guest's malloc heap placement made as the process started (see
+/// [`place_guest_malloc_at_start`]), until a guest is loaded with it.
+static MALLOC_AT_START: std::sync::Mutex<Option<GuestMallocPlacement>> =
+    std::sync::Mutex::new(None);
+
+/// Places the guest's malloc heap as early as the process can, as [`reserve_low_at_start`] does:
+/// what the process has mapped then is the same whatever it then does, so a replay of a recording
+/// finds the spot the recording's guest had free too (where it would otherwise have, e.g., the
+/// recording loaded first).
+pub(crate) fn place_guest_malloc_at_start() {
+    match GuestMallocPlacement::new() {
+        Ok(placement) => {
+            *MALLOC_AT_START.lock().unwrap_or_else(|e| e.into_inner()) = Some(placement)
+        }
+        Err(e) => debug!("not placing the guest's malloc heap yet: {e:#}"),
+    }
+}
+
+/// The placement for the guest about to be loaded: the one made as the process started, or a new
+/// one (e.g. for an exec).
+pub(crate) fn take_guest_malloc_placement() -> Result<GuestMallocPlacement> {
+    match MALLOC_AT_START.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        Some(placement) => Ok(placement),
+        None => GuestMallocPlacement::new(),
+    }
+}
+
+/// Has the next guest loaded get `entropy` as its `malloc_entropy` (e.g. the one a recording's
+/// guest had), placing its heap where that says.
+pub(crate) fn use_guest_malloc_entropy(entropy: [u64; 2]) -> Result<()> {
+    let mut at_start = MALLOC_AT_START.lock().unwrap_or_else(|e| e.into_inner());
+    let window = current_xzone_window()?;
+    let candidate_addr = window.first + (entropy[1] as u32 as u64) % window.candidates * XZONE_GRANULE;
+    match at_start.as_mut() {
+        Some(placement) if placement.reservation.addr == candidate_addr => {
+            placement.entropy = entropy;
+        }
+        _ => {
+            // Gives back the spot it had first.
+            *at_start = None;
+            *at_start = Some(GuestMallocPlacement::with_entropy(entropy)?);
+        }
+    }
+    Ok(())
+}
+
 /// Where the guest's malloc will reserve its heap, and the `malloc_entropy` that makes it do so.
 ///
 /// The range is reserved on the host until the guest asks for it (see [`Self::take_reservation`])
@@ -155,46 +207,62 @@ impl Reservation {
 impl GuestMallocPlacement {
     /// Picks a free spot for the guest's xzone malloc heap reservation and reserves it.
     pub(crate) fn new() -> Result<Self> {
-        let macos_major = macos_major_version().context("could not determine macOS version")?;
-        let window = xzone_window(macos_major)
-            .with_context(|| format!("guest malloc placement unknown for macOS {}", macos_major))?;
-
+        let window = current_xzone_window()?;
         for candidate in 0..window.candidates {
-            let mut addr = window.first + candidate * XZONE_GRANULE;
-            let kr = unsafe {
-                mach_vm_allocate(
-                    nix::libc::mach_task_self(),
-                    &mut addr,
-                    XZONE_RESERVATION_SIZE,
-                    VM_FLAGS_FIXED,
-                )
-            };
-            if kr != KERN_SUCCESS {
-                continue;
+            if let Some(reservation) = Self::reserve(&window, candidate) {
+                let mut random = [0u64; 2];
+                if unsafe { getentropy(random.as_mut_ptr() as _, 16) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                return Ok(Self {
+                    entropy: [
+                        random[0],
+                        xzone_entropy(candidate, window.candidates, random[1]),
+                    ],
+                    reservation,
+                });
             }
-            debug!("reserved {:#x} for the guest's malloc heap", addr);
-            crate::vm::reserved_for_guest(addr, XZONE_RESERVATION_SIZE);
-
-            let mut random = [0u64; 2];
-            if unsafe { getentropy(random.as_mut_ptr() as _, 16) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            return Ok(Self {
-                entropy: [
-                    random[0],
-                    xzone_entropy(candidate, window.candidates, random[1]),
-                ],
-                reservation: Reservation {
-                    addr,
-                    size: XZONE_RESERVATION_SIZE,
-                    taken: Arc::new(AtomicBool::new(false)),
-                },
-            });
         }
         Err(AddressSpaceConflict {
             what: "the guest's malloc heap",
         }
         .into())
+    }
+
+    /// The placement `entropy` gives the guest's malloc (e.g. a recorded guest's), reserved.
+    fn with_entropy(entropy: [u64; 2]) -> Result<Self> {
+        let window = current_xzone_window()?;
+        let candidate = (entropy[1] as u32 as u64) % window.candidates;
+        let reservation = Self::reserve(&window, candidate).ok_or(AddressSpaceConflict {
+            what: "the guest's malloc heap, where it was",
+        })?;
+        Ok(Self {
+            entropy,
+            reservation,
+        })
+    }
+
+    /// Reserves `window`'s `candidate`, if it's free.
+    fn reserve(window: &XzoneWindow, candidate: u64) -> Option<Reservation> {
+        let mut addr = window.first + candidate * XZONE_GRANULE;
+        let kr = unsafe {
+            mach_vm_allocate(
+                nix::libc::mach_task_self(),
+                &mut addr,
+                XZONE_RESERVATION_SIZE,
+                VM_FLAGS_FIXED,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return None;
+        }
+        debug!("reserved {:#x} for the guest's malloc heap", addr);
+        crate::vm::reserved_for_guest(addr, XZONE_RESERVATION_SIZE);
+        Some(Reservation {
+            addr,
+            size: XZONE_RESERVATION_SIZE,
+            taken: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// If `(addr, size)` is our reservation, hands it over to the guest: returns it (while not

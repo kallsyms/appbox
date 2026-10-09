@@ -103,7 +103,7 @@ impl Loader {
         let guest_malloc = if cfg!(test) {
             None
         } else {
-            Some(GuestMallocPlacement::new()?)
+            Some(crate::layout::take_guest_malloc_placement()?)
         };
         let mut loader = Self::new_with_shared_cache(
             executable,
@@ -134,6 +134,11 @@ impl Loader {
             entry_point: 0,
             stack_pointer: 0,
         }
+    }
+
+    /// The `malloc_entropy` the guest was given (see [`crate::layout::GuestMallocPlacement`]).
+    pub(crate) fn malloc_entropy(&self) -> Option<[u64; 2]> {
+        self.guest_malloc.as_ref().map(|placement| placement.entropy)
     }
 
     /// Gives up the image's memory (on exec), leaving placeholders in its place (see

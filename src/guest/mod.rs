@@ -73,6 +73,7 @@ pub fn prepare() -> Result<Option<Program>> {
     crate::respawn::respawn()?;
     crate::mach::reserve_kernel_memory_region();
     crate::layout::reserve_low_at_start();
+    crate::layout::place_guest_malloc_at_start();
     Ok(crate::respawn::spawned_guest()?.map(|request| Program {
         path: request.path,
         argv: request.argv,
@@ -463,6 +464,7 @@ pub struct GuestBuilder {
     count_instructions: bool,
     catch_host_signals: bool,
     signal_seed: Option<u64>,
+    malloc_entropy: Option<[u64; 2]>,
     report_host_mappings: bool,
     map_host_memory_on_fault: bool,
 }
@@ -526,7 +528,18 @@ impl GuestBuilder {
         self
     }
 
+    /// The `malloc_entropy` the guest's malloc gets (random by default), which places its heap
+    /// and seeds its randomization: the same as before (see [`Guest::malloc_entropy`]), e.g. to
+    /// replay a recording, its heap is where it was, and it allocates as it did.
+    pub fn malloc_entropy(mut self, entropy: [u64; 2]) -> Self {
+        self.malloc_entropy = Some(entropy);
+        self
+    }
+
     pub fn build(self) -> Result<Guest> {
+        if let Some(entropy) = self.malloc_entropy {
+            crate::layout::use_guest_malloc_entropy(entropy)?;
+        }
         crate::layout::release_low_at_start(self.report_host_mappings);
         let mut handler = DefaultTrapHandler::new(self.threading)?;
         handler.catch_host_signals = self.catch_host_signals;
@@ -607,6 +620,12 @@ pub struct Guest {
 }
 
 impl Guest {
+    /// The `malloc_entropy` the guest's malloc got (see [`GuestBuilder::malloc_entropy`]), if
+    /// appbox placed its heap.
+    pub fn malloc_entropy(&self) -> Option<[u64; 2]> {
+        self.loader.malloc_entropy()
+    }
+
     pub fn builder(program: Program) -> GuestBuilder {
         GuestBuilder {
             program,
@@ -616,6 +635,7 @@ impl Guest {
             count_instructions: false,
             catch_host_signals: true,
             signal_seed: None,
+            malloc_entropy: None,
             report_host_mappings: false,
             map_host_memory_on_fault: true,
         }
