@@ -45,4 +45,10 @@ impl Memory<'_> {
     pub fn pages_reachable(&self, pointers: &[u64]) -> HashSet<u64> {
         crate::trap::explore_pointers(&self.0, pointers)
     }
+
+    /// The pages syscall `num` given `args` might write (see [`Self::pages_reachable`]), which for
+    /// common syscalls known to only write through their arguments is only what those point to.
+    pub fn pages_syscall_may_write(&self, num: u64, args: &[u64; 16]) -> HashSet<u64> {
+        crate::trap::pages_syscall_may_write(&self.0, num, args)
+    }
 }

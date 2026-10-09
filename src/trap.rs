@@ -1097,7 +1097,7 @@ impl DefaultTrapHandler {
         // The host (the kernel, or this handler) writes guest memory the arguments point to
         // directly, which checkpoints must hear about first.
         if vma.checkpointing() {
-            for page in explore_pointers(vma, &args) {
+            for page in pages_syscall_may_write(vma, num, &args) {
                 vma.log_host_write(page, 0x1000);
             }
         }
@@ -1775,7 +1775,51 @@ impl DefaultTrapHandler {
 // Currently recurses up to 2 levels deep, as I can't think of any syscalls which would
 // pointer chase more than that.
 pub fn explore_pointers(vma: &VirtMemAllocator, entry_points: &[u64]) -> HashSet<u64> {
-    let mut readable_pages = HashMap::new();
+    explore_pointers_to(vma, entry_points, 3)
+}
+
+/// The guest pages a syscall `num` with `args` may write (that the host writes, so the VM doesn't
+/// see), at 4 KiB granularity: exactly what its specification says it writes, if
+/// [`crate::syscall_writes`] knows it, or what its arguments point to, and what pointers found
+/// there point to in turn ([`explore_pointers`]). Exploring reaches much of the stack and what
+/// it points to: over a hundred pages, which recording (or checkpointing) snapshots and compares
+/// around every syscall.
+pub fn pages_syscall_may_write(
+    vma: &VirtMemAllocator,
+    num: u64,
+    args: &[u64; 16],
+) -> HashSet<u64> {
+    const PAGE: u64 = 0x1000;
+    let Some(ranges) = crate::syscall_writes::syscall_writes(vma, num, args) else {
+        debug!(
+            "exploring what {} may write",
+            syscalls::syscall_name(num).unwrap_or("<unknown>")
+        );
+        return explore_pointers(vma, &args[..]);
+    };
+    let mut readable = PageMap::default();
+    let mut pages = HashSet::new();
+    for (addr, len) in ranges {
+        let mut page = addr & !(PAGE - 1);
+        while page < addr.saturating_add(len) {
+            if readable_page(vma, page, &mut readable) {
+                pages.insert(page);
+            }
+            page += PAGE;
+        }
+    }
+    pages
+}
+
+/// [`explore_pointers`], following up to `hops` pointers found in what `entry_points` point to
+/// (0: only the pages those point to, a window's worth).
+fn explore_pointers_to(vma: &VirtMemAllocator, entry_points: &[u64], hops: u32) -> HashSet<u64> {
+    /// How far past each pointer to look for more (arbitrary).
+    const WINDOW: u64 = 0x200;
+    /// Pointers in memory are at least this aligned (MIG packs messages to 4 bytes).
+    const ALIGN: u64 = 4;
+    const PAGE: u64 = 0x1000;
+    let mut readable_pages = PageMap::default();
     let mut queue = entry_points
         .iter()
         .filter_map(|&addr| {
@@ -1786,38 +1830,74 @@ pub fn explore_pointers(vma: &VirtMemAllocator, entry_points: &[u64]) -> HashSet
             }
         })
         .collect::<VecDeque<_>>();
-    let mut pages = HashSet::from_iter(queue.iter().map(|&(addr, _)| addr & !0xfff));
+    let mut pages: PageSet = queue.iter().map(|&(addr, _)| addr & !(PAGE - 1)).collect();
 
+    let mut window = vec![0u8; (WINDOW + 8) as usize];
     while let Some((start_addr, depth)) = queue.pop_front() {
-        // TODO: we can probably safely assume alignment here
-        // TODO: +0x200 is arbitrary
-        for addr in start_addr..start_addr + 0x200 {
-            // +0x200 can take us to a new, potentially unmapped page so we have to check.
-            // But we only have to do this when crossing the page boundry, not every time.
-            if (addr + 7) & !0xfff != addr & !0xfff {
-                if !check_ptr(vma, addr, &mut readable_pages) {
-                    break;
-                }
-                pages.insert((addr + 7) & !0xfff);
+        // The window, up to the first page that isn't readable, read at once.
+        let first = start_addr.next_multiple_of(ALIGN);
+        let mut end = first;
+        let mut page = first & !(PAGE - 1);
+        while end < start_addr + WINDOW + 8 {
+            if !readable_page(vma, page, &mut readable_pages) {
+                break;
             }
-            let maybe_ptr = vma.read_qword(addr).unwrap();
-            if !readable_page(vma, maybe_ptr & !0xfff, &mut readable_pages) {
+            pages.insert(page);
+            page += PAGE;
+            end = page.min(start_addr + WINDOW + 8);
+        }
+        if end < first + 8 {
+            continue;
+        }
+        if depth >= hops {
+            continue;
+        }
+        let len = (end - first) as usize;
+        if vma.read(first, &mut window[..len]).is_err() {
+            continue;
+        }
+        for offset in (0..=len - 8).step_by(ALIGN as usize) {
+            let maybe_ptr = u64::from_le_bytes(window[offset..offset + 8].try_into().unwrap());
+            let ptr_page_addr = maybe_ptr & !(PAGE - 1);
+            if pages.contains(&ptr_page_addr)
+                || !readable_page(vma, ptr_page_addr, &mut readable_pages)
+            {
                 continue;
             }
-            let ptr_page_addr = maybe_ptr & !0xfff;
-            if !pages.contains(&ptr_page_addr) {
-                pages.insert(ptr_page_addr);
-                if depth < 2 {
-                    queue.push_back((maybe_ptr, depth + 1));
-                }
+            pages.insert(ptr_page_addr);
+            if depth + 1 < hops {
+                queue.push_back((maybe_ptr, depth + 1));
             }
         }
     }
 
-    pages
+    pages.into_iter().collect()
 }
 
-fn check_ptr(vma: &VirtMemAllocator, ptr: u64, readable_pages: &mut HashMap<u64, bool>) -> bool {
+/// Hashes page addresses cheaply: they're spread enough above the page offset.
+#[derive(Default)]
+struct PageHasher(u64);
+
+impl std::hash::Hasher for PageHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 << 8 | byte as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+
+    fn write_u64(&mut self, page: u64) {
+        self.0 = (page >> 12).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type PageSet = HashSet<u64, std::hash::BuildHasherDefault<PageHasher>>;
+type PageMap = HashMap<u64, bool, std::hash::BuildHasherDefault<PageHasher>>;
+
+fn check_ptr(vma: &VirtMemAllocator, ptr: u64, readable_pages: &mut PageMap) -> bool {
     readable_page(vma, ptr & !0xfff, readable_pages)
         && readable_page(vma, (ptr + 7) & !0xfff, readable_pages)
 }
@@ -1825,11 +1905,7 @@ fn check_ptr(vma: &VirtMemAllocator, ptr: u64, readable_pages: &mut HashMap<u64,
 /// Whether `page` is mapped into the guest and readable on the host. Guest mappings can be
 /// inaccessible on the host (e.g. PROT_NONE guard ranges), and reading those through the
 /// VirtMemAllocator, which dereferences host memory directly, would crash.
-fn readable_page(
-    vma: &VirtMemAllocator,
-    page: u64,
-    readable_pages: &mut HashMap<u64, bool>,
-) -> bool {
+fn readable_page(vma: &VirtMemAllocator, page: u64, readable_pages: &mut PageMap) -> bool {
     *readable_pages
         .entry(page)
         .or_insert_with(|| read_guest(vma, page, &mut [0u8]).is_some())

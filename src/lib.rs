@@ -19,6 +19,7 @@ mod runner;
 pub(crate) mod signals;
 mod symbols;
 pub mod syscalls;
+mod syscall_writes;
 mod threading;
 mod threads;
 mod trap;
