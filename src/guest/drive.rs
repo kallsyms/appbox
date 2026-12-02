@@ -372,7 +372,8 @@ impl<'a> Driver<'a> {
                         let registers = Registers::save(&self.vm.vcpu)?;
                         let same_stack = || {
                             target.stack_digest.is_none_or(|digest| {
-                                super::memory::stack_digest(&self.vm.vma(), registers.sp)
+                                let (sp, fp) = (registers.sp, registers.x[29]);
+                                super::memory::stack_digest(&self.vm.vma(), sp, fp)
                                     == Some(digest)
                             })
                         };
