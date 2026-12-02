@@ -309,7 +309,8 @@ impl<'a> Driver<'a> {
     fn step(&mut self, slice: &Slice) -> Result<Option<ExitKind>> {
         self.stepping = false;
         if let Slice::At(target) = slice {
-            if target.is_at(&Registers::save(&self.vm.vcpu)?) {
+            let instruction = self.instruction_at(target.registers.pc);
+            if target.is_at(&Registers::save(&self.vm.vcpu)?, instruction) {
                 if let Some(exit) = self.slice_ended()? {
                     return Ok(Some(exit));
                 }
@@ -324,6 +325,15 @@ impl<'a> Driver<'a> {
                 None => self.stop(Stop::Step),
             },
             result => self.handle(result),
+        }
+    }
+
+    /// The instruction at `pc`, or 0 (udf) if it can't be read.
+    fn instruction_at(&self, pc: u64) -> u32 {
+        let mut word = [0u8; 4];
+        match self.vm.vma().read(pc, &mut word) {
+            Ok(_) => u32::from_le_bytes(word),
+            Err(_) => 0,
         }
     }
 
@@ -364,6 +374,7 @@ impl<'a> Driver<'a> {
         let max_hits = target.instructions.saturating_sub(progress) + MISSED_SLACK;
         self.vm
             .set_hardware_breakpoint_slot(LANDING_SLOT, Some(target.registers.pc))?;
+        let instruction = self.instruction_at(target.registers.pc);
         let landing = (|| {
             let mut hits = 0u64;
             loop {
@@ -377,7 +388,7 @@ impl<'a> Driver<'a> {
                                     == Some(digest)
                             })
                         };
-                        if target.is_at(&registers) && same_stack() {
+                        if target.is_at(&registers, instruction) && same_stack() {
                             return Ok(Landing::Reached);
                         }
                         if self.hooks_breakpoint_at(registers.pc) {

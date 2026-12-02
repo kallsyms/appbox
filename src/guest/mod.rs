@@ -16,6 +16,7 @@
 mod cx;
 mod drive;
 mod memory;
+mod restartable;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -382,10 +383,19 @@ impl Target {
         }
     }
 
-    /// Whether `registers` are at this point.
-    pub fn is_at(&self, registers: &Registers) -> bool {
+    /// Whether `registers` are at this point, where the instruction is `instruction`. What it
+    /// loads doesn't count if it loads several registers: an interrupt partway through it (e.g.
+    /// where a thread was preempted when recording) can leave some of them loaded already, though
+    /// running it overwrites them anyway (see `restartable.rs`).
+    pub fn is_at(&self, registers: &Registers, instruction: u32) -> bool {
         let (a, b) = (&self.registers, registers);
-        a.pc == b.pc && a.sp == b.sp && a.x == b.x && a.q == b.q && a.cpsr >> 28 == b.cpsr >> 28
+        if a.pc != b.pc || a.sp != b.sp || a.cpsr >> 28 != b.cpsr >> 28 {
+            return false;
+        }
+        let loaded = restartable::interrupted_loads(instruction);
+        let x_same = (0..31).all(|i| loaded.x & (1 << i) != 0 || a.x[i] == b.x[i]);
+        let q_same = (0..32).all(|i| loaded.q & (1 << i) != 0 || a.q[i] == b.q[i]);
+        x_same && q_same
     }
 }
 
