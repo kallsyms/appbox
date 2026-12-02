@@ -216,11 +216,29 @@ impl GuestFds {
         }
     }
 
-    /// Tracks the syscall thread `id` was blocked in, now that it has returned `ret`.
-    pub(crate) fn resumed(&mut self, vma: &VirtMemAllocator, id: ThreadId, ret: SyscallReturn) {
-        if let Some((num, args)) = self.pending.remove(&id) {
-            self.track(vma, num, &args, ret);
-        }
+    /// Tracks the syscall thread `id` was blocked in, now that it has returned `ret`. Returns the
+    /// descriptors it created.
+    pub(crate) fn resumed(
+        &mut self,
+        vma: &VirtMemAllocator,
+        id: ThreadId,
+        ret: SyscallReturn,
+    ) -> Vec<i32> {
+        let Some((num, args)) = self.pending.remove(&id) else {
+            return Vec::new();
+        };
+        self.track(vma, num, &args, ret);
+        created_fds(vma, num, &args, ret)
+    }
+
+    /// Counts `fds`, made outside the guest's syscalls, as the guest's.
+    pub(crate) fn adopt(&mut self, fds: &[i32]) {
+        self.fds.extend(fds);
+    }
+
+    /// Stops counting `fd`, closed outside the guest's syscalls, as the guest's.
+    pub(crate) fn forget(&mut self, fd: i32) {
+        self.fds.remove(&fd);
     }
 
     /// Forgets the syscalls threads other than `id` are blocked in, e.g. in a fork's child,

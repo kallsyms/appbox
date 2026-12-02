@@ -133,6 +133,31 @@ impl ThreadCx<'_> {
             .deallocate_guest_memory(&mut self.vm.vma(), loader, addr, size)
     }
 
+    /// Makes syscall `num` with `args` on the host for the guest, there and then (even one that
+    /// blocks), e.g. replaying one that blocked when recorded. Descriptors it opens or closes
+    /// count as the guest's, as if the guest had made it, so that e.g. restoring a checkpoint
+    /// undoes them. Not for syscalls that map or unmap memory.
+    pub fn forward_syscall(&mut self, num: u64, args: &[u64; 16]) -> super::Returned {
+        let (x0, x1, flags) = self
+            .handler()
+            .forward_for_guest(&self.vm.vma(), num, args);
+        super::Returned { x0, x1, flags }
+    }
+
+    /// Counts descriptors `fds`, which the embedder opened, as the guest's: e.g. ones standing
+    /// in for descriptors another process gave the guest when recording. Restoring a checkpoint
+    /// from before closes them, and one from after they're closed opens them again.
+    pub fn adopt_descriptors(&mut self, fds: &[i32]) {
+        self.handler().adopt_descriptors(fds);
+    }
+
+    /// Closes the guest's descriptor `fd`, as the guest closing it would (so restoring a
+    /// checkpoint from before opens it again).
+    pub fn close_descriptor(&mut self, fd: i32) -> Result<()> {
+        self.handler().close_descriptor(fd)?;
+        Ok(())
+    }
+
     /// Maps `contents` at `addr` (host page aligned) as guest memory, replacing what was there,
     /// e.g. to put back what [`GuestMemoryChanges::host_mappings`] reported when recording.
     pub fn map_guest_memory(&mut self, addr: u64, contents: &[u8]) -> Result<()> {

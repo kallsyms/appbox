@@ -824,7 +824,10 @@ impl DefaultTrapHandler {
                 vcpu.get_reg(av::Reg::X1)?,
                 vcpu.get_reg(av::Reg::CPSR)?,
             );
-            self.fds.resumed(vma, to, ret);
+            let created = self.fds.resumed(vma, to, ret);
+            if self.checkpointing() {
+                self.journal_opened(created);
+            }
         }
         Ok(true)
     }
@@ -1195,10 +1198,52 @@ impl DefaultTrapHandler {
                 let addr = unsafe { *(args[1] as *const u64) };
                 self.journal_removing(vma, addr, args[2]);
             }
+            _ => self.journal_closing_fds(num, args),
+        }
+    }
+
+    /// Journals the guest's descriptors syscall `num` is about to close (or replace).
+    fn journal_closing_fds(&mut self, num: u64, args: &[u64; 16]) {
+        match num {
             syscalls::SYS_dup2 if args[0] != args[1] => self.journal_closing(args[1] as i32),
             _ if crate::fds::closes_fd(num) => self.journal_closing(args[0] as i32),
             _ => {}
         }
+    }
+
+    /// Makes syscall `num` on the host as the guest would, there and then, keeping track of the
+    /// descriptors it opens and closes as the guest's (so e.g. restoring a checkpoint undoes
+    /// them). For embedders making a syscall for the guest themselves, e.g. replaying one that
+    /// blocked when recorded. Not for syscalls that change memory mappings, which the VM must
+    /// follow.
+    pub(crate) fn forward_for_guest(
+        &mut self,
+        vma: &VirtMemAllocator,
+        num: u64,
+        args: &[u64; 16],
+    ) -> crate::threads::SyscallReturn {
+        self.journal_closing_fds(num, args);
+        let ret = forward_syscall(num, args);
+        if self.checkpointing() {
+            self.journal_opened(crate::fds::created_fds(vma, num, args, ret));
+        }
+        self.fds.track(vma, num, args, ret);
+        ret
+    }
+
+    /// Counts descriptors `fds`, which the embedder opened, as the guest's.
+    pub(crate) fn adopt_descriptors(&mut self, fds: &[i32]) {
+        if self.checkpointing() {
+            self.journal_opened(fds.to_vec());
+        }
+        self.fds.adopt(fds);
+    }
+
+    /// Closes the guest's descriptor `fd` for the embedder, as the guest closing it would.
+    pub(crate) fn close_descriptor(&mut self, fd: i32) -> nix::Result<()> {
+        self.journal_closing(fd);
+        self.fds.forget(fd);
+        nix::unistd::close(fd)
     }
 
     fn write_out_address(&self, out_addr: u64, value: u64) {

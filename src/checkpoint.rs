@@ -673,4 +673,44 @@ mod tests {
         assert_eq!(vm.checkpointed_bytes(), 0);
         Ok(())
     }
+
+    /// Descriptors an embedder opens or closes for the guest (see `ThreadCx::forward_syscall`,
+    /// `adopt_descriptors` and `close_descriptor`) are undone like the guest's own.
+    #[test]
+    fn restoring_a_checkpoint_undoes_descriptors_made_for_the_guest() -> Result<()> {
+        use std::os::fd::IntoRawFd;
+
+        let _guard = VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut vm = VmManager::new()?;
+        let mut handler = DefaultTrapHandler::new(crate::threading::ThreadingModel::TimeShared)?;
+        let open = |path: &str| std::fs::File::open(path).unwrap().into_raw_fd();
+        let kept = open("/dev/zero");
+        handler.adopt_descriptors(&[kept]);
+        let kept_file = file_of(kept);
+
+        let checkpoint = handler.checkpoint(&mut vm)?;
+        let path = std::ffi::CString::new("/dev/null")?;
+        let mut args = [0u64; 16];
+        args[0] = path.as_ptr() as u64;
+        let (forwarded, _, flags) =
+            handler.forward_for_guest(&vm.vma(), crate::syscalls::SYS_open, &args);
+        assert_eq!(flags & (1 << 29), 0, "open failed: {forwarded}");
+        let forwarded = forwarded as i32;
+        let adopted = open("/dev/random");
+        handler.adopt_descriptors(&[adopted]);
+        let (forwarded_file, adopted_file) = (file_of(forwarded), file_of(adopted));
+        handler.close_descriptor(kept)?;
+        assert_eq!(file_of(kept), None);
+
+        handler.restore(&mut vm, &checkpoint)?;
+        assert_eq!(file_of(kept), kept_file, "the descriptor closed since isn't back");
+        assert_ne!(file_of(forwarded), forwarded_file, "the forwarded open isn't undone");
+        assert_ne!(file_of(adopted), adopted_file, "the adopted descriptor isn't closed");
+        assert!(handler.fds.contains_fd(kept));
+        assert!(!handler.fds.contains_fd(forwarded) && !handler.fds.contains_fd(adopted));
+
+        handler.discard_checkpoint(&mut vm, &checkpoint)?;
+        handler.close_descriptor(kept)?;
+        Ok(())
+    }
 }
